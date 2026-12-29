@@ -1,0 +1,1298 @@
+"""Runs papers.py against a local stand-in for every source.
+
+  python3 -m unittest discover -s skills/academic-research/test
+
+PAPERS_LIVE=1 also asks the real sources (free, about 25 requests).
+"""
+
+import contextlib
+import csv
+import gzip
+import io
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest import mock
+from urllib.parse import parse_qsl, unquote, urlsplit
+
+SKILL = Path(__file__).parents[1]
+sys.path.insert(0, str(SKILL / "scripts"))
+import openalex  # noqa: E402
+import papers  # noqa: E402
+
+TITLE = "Trust and reciprocity in small societies"
+
+
+def pubmed(pmid, title, doi="", kind="Journal Article"):
+    return (f"<PubmedArticle><MedlineCitation><PMID>{pmid}</PMID><Article><Journal><JournalIssue><PubDate><Year>2019</Year>"
+            f"<Month>Jun</Month></PubDate></JournalIssue><Title>Journal</Title></Journal><ArticleTitle>{title}</ArticleTitle><Abstract>"
+            f"<AbstractText Label='AIM'>We <i>ask</i>.</AbstractText></Abstract><AuthorList><Author><LastName>Berg</LastName>"
+            f"<ForeName>Joyce</ForeName></Author></AuthorList><PublicationTypeList><PublicationType>{kind}</PublicationType>"
+            f"</PublicationTypeList></Article></MedlineCitation><PubmedData><ArticleIdList><ArticleId IdType='doi'>{doi}"
+            f"</ArticleId></ArticleIdList><ReferenceList><Reference><ArticleIdList><ArticleId IdType='doi'>10.1000/other"
+            f"</ArticleId></ArticleIdList></Reference></ReferenceList></PubmedData></PubmedArticle>")
+
+
+def work(number, title, doi, **more):
+    return {"id": f"https://openalex.org/W{number}", "display_name": title, "doi": f"https://doi.org/{doi}",
+            "publication_year": 2019, "cited_by_count": 7, "authorships": [{"author": {"display_name": "Joyce Berg"}}], **more}
+
+
+def crossref(doi, title=TITLE, **more):
+    return {"DOI": doi, "title": [title], "author": [{"given": "Joyce", "family": "Berg"}], "type": "journal-article",
+            "issued": {"date-parts": [[2019, 5]]}, **more}
+
+
+def essence_of(lines):
+    return papers.essence(" ".join(lines).replace("#", ""))
+
+
+ARTICLE = """<article xmlns:mml="m"><front><article-meta><abstract><p>Short.</p></abstract></article-meta></front><body>
+<sec><title>Methods</title><p>We asked 28.5% of the people <inline-formula><alternatives><tex-math>JUNK</tex-math>
+<mml:math>x</mml:math></alternatives></inline-formula>.</p><sec><title>Sample</title><p>Forty.</p></sec>
+<table-wrap><label>Table 1</label><table><tr><td>a</td><td>b</td></tr></table></table-wrap></sec></body>
+<back><ref-list><ref>A reference</ref></ref-list></back></article>"""
+PAGE = """<html><head><title>T</title></head><body><nav>menu</nav><p>Report an issue</p><h1>Paper</h1><h6>Abstract</h6>
+<p>We <math alttext="x^2"><mi>x</mi><mn>2</mn></math> it.</p><h2>1 Methods</h2><p>Done.</p>
+<section class="ltx_bibliography"><h2>References</h2><section>inner</section><p>old</p></section><p>After.</p></body></html>"""
+
+REGISTRY = {
+    "10.1000/good": crossref("10.1000/good"),
+    "10.1000/pulled": crossref("10.1000/pulled", **{"updated-by": [
+        {"type": "retraction", "DOI": "10.1000/notice", "updated": {"date-parts": [[2020, 2, 6]]}}, {"type": "new_version"}]}),
+    "10.1000/notice": crossref("10.1000/notice", "Retraction notice", **{"update-to": [{"type": "retraction", "DOI": "10.1000/pulled"}]}),
+    "10.3386/w1": crossref("10.3386/w1", type="report"),
+    "10.1000/draft": crossref("10.1000/draft", type="posted-content",
+                           relation={"is-preprint-of": [{"id-type": "doi", "id": "10.1000/pulled"}]}),
+}
+
+
+def cites(number, doi, *works, by=()):
+    """An OpenAlex record with the works it cites and its authors."""
+    return {"id": f"https://openalex.org/W{number}", "doi": f"https://doi.org/10.1000/{doi}", "ids": {},
+            "referenced_works": [f"https://openalex.org/W{work}" for work in works],
+            "authorships": [{"author": {"id": f"https://openalex.org/A{person}", "display_name": "Wei Wang"}} for person in by]}
+
+
+def places(title, *dois, kind="article", by=("Joyce Berg",), year=2019):
+    """An OpenAlex record with its copies: (DOI, kind of the source)."""
+    return {"doi": f"https://doi.org/{dois[0][0]}" if dois else None, "display_name": title, "publication_year": year, "type": kind,
+            "authorships": [{"author": {"display_name": name}} for name in by],
+            "locations": [{"landing_page_url": f"https://doi.org/{doi}", "source": {"type": source}} for doi, source in dois]}
+
+
+class Sources(BaseHTTPRequestHandler):
+    """Answers like the live sources did on 2026-12-28 for what the script relies on."""
+
+    def log_message(self, *_):
+        pass
+
+    def reply(self, body, code=200, **headers):
+        self.send_response(code)
+        for name, value in headers.items():
+            self.send_header(name.replace("_", "-"), value)
+        self.end_headers()
+        self.wfile.write(body if isinstance(body, bytes) else (body if isinstance(body, str) else json.dumps(body)).encode())
+
+    def do_POST(self):
+        self.body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.do_GET()
+
+    def do_GET(self):
+        url, server = urlsplit(self.path), self.server
+        path, params = unquote(url.path), dict(parse_qsl(url.query))
+        server.seen.append((path, params, dict(self.headers)))
+        server.times.append(time.monotonic())
+        for part, code in server.broken.items():
+            if part in path and code:  # a list holds the codes of the next answers
+                return self.reply("<html>busy</html>", code.pop() if isinstance(code, list) else code)
+        root, _, rest = path[1:].partition("/")
+        return getattr(self, "on_" + root)(rest, params)
+
+    def on_openalex(self, rest, params):
+        if name := rest.partition("/")[2].removeprefix("doi:"):
+            found = self.server.works.get(name)
+            return self.reply(found) if found else self.reply({"message": "no"}, 404)
+        kind, _, wanted = params.get("filter", "").rpartition(":")
+        if kind == "display_name.search":
+            return self.reply({"meta": {"count": len(self.server.titled)}, "results": self.server.titled})
+        if params.get("select") == "id,doi,display_name" and kind == "openalex":  # titles for papers map
+            rows = [{"id": f"https://openalex.org/{name}", "doi": f"https://doi.org/10.1000/{name}", "display_name": f"The work {name}"} for name in wanted.split("|")]
+            return self.reply({"meta": {"count": len(rows)}, "results": rows})
+        if "referenced_works" in params.get("select", "") or "is_retracted" in kind:
+            names = {name.lower() for name in wanted.split("|")}
+            rows = [paper for paper in self.server.network if names & {paper["id"][21:].lower(), paper["doi"][16:], paper["ids"].get("pmid", "")[32:]}] if kind in ("openalex", "doi", "pmid") else self.server.pulled
+            return self.reply({"meta": {"count": len(rows)}, "results": rows})
+        rows = self.server.results if "search.title_abstract_keywords" in params else []
+        if "filter" in params and "|" not in params["filter"] and params["filter"] == "doi:10.1000/b":
+            rows = [work(2, "Another paper about money", "10.1000/b")]
+        self.reply({"meta": {"count": len(rows)}, "results": rows})
+
+    def on_pubmed(self, rest, params):
+        if "esearch" in rest:
+            return self.reply({"esearchresult": {"count": "812", "idlist": ["11", "12"], "warninglist": {
+                "quotedphrasesnotfound": ['"odd phrase"'], "outputmessages": ["x"]}}})
+        self.reply("<PubmedArticleSet>" + pubmed(11, TITLE + ".", "10.1000/A") + pubmed(
+            12, "Another paper about money", "10.1000/b", "Retracted Publication") + "</PubmedArticleSet>")
+
+    def on_europepmc(self, rest, params):
+        self.reply({"hitCount": len(self.server.epmc), "resultList": {"result": self.server.epmc}})
+
+    def on_arxiv(self, rest, params):
+        self.reply('<feed xmlns="http://www.w3.org/2005/Atom" xmlns:o="o"><o:totalResults>1</o:totalResults><entry>'
+                   f"<id>http://arxiv.org/abs/1901.00001v2</id><title>{TITLE}</title><published>2019-01-01</published>"
+                   "<summary>Text</summary><author><name>Joyce Berg</name></author></entry></feed>")
+
+    def on_econbiz(self, rest, params):
+        self.reply({"hits": {"total": 1, "hits": [{"title": TITLE, "creator": ["Berg, Joyce"], "date": ["2019"]}]}})
+
+    def on_eric(self, rest, params):
+        self.reply({"response": {"numFound": 1, "docs": [{"title": "Social skills in a class of thirty", "author": ["Li, Bo"],
+                                                           "publicationdateyear": 2020}]}})
+
+    def on_core(self, rest, params):
+        if rest == "moved":
+            return self.reply("", 302, Location="/files/moved")
+        if rest.startswith("outputs/"):
+            return self.reply({"fullText": "Methods\nWe asked." if rest == "outputs/7" else None})
+        if "doi:" in params["q"]:
+            return self.reply({"totalHits": 3, "results": [
+                {"doi": "10.1000/A", "fullText": " ", "downloadUrl": ""}, {"doi": "10.1000/a", "fullText": "Methods\n \nWe asked."},
+                {"doi": "10.1000/b", "fullText": "", "downloadUrl": "https://core.ac.uk/download/77.pdf"},
+                {"doi": "10.1000/d", "fullText": None, "downloadUrl": "https://core.ac.uk/download/7.pdf"},
+                {"doi": "10.1000/other", "fullText": "Not asked for."}]})
+        start = int(params.get("offset", 0))
+        self.reply({"totalHits": 103, "results": [
+            {"title": f"{TITLE} {n}", "authors": [{"name": "Berg, Joyce"}], "yearPublished": 2019, "doi": None, "abstract": "Text",
+             "downloadUrl": f"https://core.ac.uk/download/{n}.pdf"} for n in range(start, min(start + int(params["limit"]), 103))]})
+
+    def on_nep(self, rest, params):
+        code = rest.removeprefix("nep-").removesuffix(".rss.xml")
+        if code not in ("exp", "lab"):
+            return self.reply("<html>no</html>", 404)
+        items = "".join(f"<r:item><r:title>{title}</r:title><r:link>https://d.repec.org/n?u=RePEc:x:y:{n}&amp;r=&amp;r={code}</r:link>"
+                        f"<r:description>Text</r:description><dc:creator>Joyce Berg</dc:creator><dc:date>{year}</dc:date></r:item>"
+                        for n, title, year in ((1, TITLE, 2026), (2, f"An old paper of the report {code}", 1999)))
+        self.reply(f'<rdf xmlns:r="http://purl.org/rss/1.0/" xmlns:dc="d"><r:channel><dc:date>2026-12-21</dc:date></r:channel>{items}</rdf>')
+
+    def on_s2(self, rest, params):
+        if rest == "paper/batch":
+            self.server.batches.append(self.body["ids"])
+            if "citations" in params["fields"]:
+                return self.reply([{"paperId": "s1", "externalIds": {"DOI": "10.1000/SEED"},
+                                    "citations": [{"paperId": f"c{n}", "externalIds": {"DOI": f"10.1000/c{n}"}} for n in range(60)] + [{"paperId": None}]},
+                                   {"paperId": "s2", "citations": [{"paperId": "x7", "externalIds": {"DOI": "10.1000/C7"}}]}, None][:len(self.body["ids"])])
+            if "references" in params["fields"]:  # c7 cites both seeds, so its other references count most
+                lists = {"c7": ["s1", "s2", "p1", "p3"], "c1": ["s1", "p2"], "c2": ["s1", "p2"]}
+                dois = {"s1": {"DOI": "10.1000/seed"}, "p1": {"DOI": "10.1000/p1"}, "p2": {"DOI": "10.1000/p2"}}
+                return self.reply([{"references": [{"paperId": name, "externalIds": dois.get(name)} for name in lists[one]] if one in lists else None}
+                                   for one in (one.rpartition("/")[2] for one in self.body["ids"])])
+            if "title" in params["fields"]:
+                names = [one.rpartition("/")[2] for one in self.body["ids"]]
+                return self.reply([{"title": f"The paper with the name {name}", "year": 2019, "externalIds": {"DOI": f"10.1000/{name}"}}
+                                   if name != "c3" else None for name in names])
+            files = {"DOI:10.1000/s": f"http://{self.headers['Host']}/files/paper.pdf", "DOI:10.1000/t": "https://doi.org/10.1000/t"}
+            return self.reply([{"openAccessPdf": {"url": files[name]}} if name in files else None for name in self.body["ids"]])
+        self.reply({"total": 1, "data": [
+            {"title": TITLE, "year": 2019, "venue": "Journal", "citationCount": 9, "abstract": None, "authors": [{"name": "Joyce Berg"}],
+             "externalIds": {"DOI": "10.1000/A", "PubMed": "11", "PubMedCentral": "5"}, "openAccessPdf": {"url": ""},
+             "publicationTypes": ["JournalArticle"]}]})
+
+    def on_crossref(self, rest, params):
+        if params.get("select") == "DOI,reference":  # only the registry has the list of c3
+            return self.reply({"message": {"items": [{"DOI": "10.1000/C3", "reference": [
+                {"DOI": "10.1000/SEED"}, {"DOI": "10.1000/P9"}, {"unstructured": "A book"}]}]}})
+        if "10.1000/c3" in params.get("filter", ""):  # which Semantic Scholar does not know
+            return self.reply({"message": {"items": [crossref("10.1000/C3", "A paper that only the registry knows")]}})
+        if "query.title" in params:
+            return self.reply({"message": {"items": self.server.namesakes}})
+        if params.get("filter", "").startswith("doi:"):
+            asked = [one.removeprefix("doi:") for one in params["filter"].split(",")]
+            return self.reply({"message": {"items": [REGISTRY[one] for one in asked if one in REGISTRY]}})
+        if not rest:
+            return self.reply({"message": {"items": self.server.lines or list(REGISTRY.values())[:1]}})
+        self.reply({"message": REGISTRY[rest]}) if rest in REGISTRY else self.reply("Resource not found.", 404)
+
+    def on_openaire(self, rest, params):
+        if "mainTitle" in params:
+            return self.reply({"header": {"numFound": len(self.server.packages)}, "results": self.server.packages})
+        first, page, size = params["search"].split(" ")[0].strip("("), int(params["page"]), int(params["pageSize"])
+        most = 230 if len(first) == 1 else 0  # for (a OR b): 230 papers of its own
+        self.reply({"header": {"numFound": most}, "results": [
+            {"id": f"{first}{n}" if n else "both", "mainTitle": f"{TITLE} {first} {n}", "descriptions": ["Text", None], "publicationDate": "2019-05-01",
+             "authors": [{"fullName": "Berg, Joyce"}], "container": {"name": "Journal"}, "pids": [{"scheme": "doi", "value": f"10.1000/{first}{n}"}],
+             "instances": [{"type": "Article", "alternateIdentifiers": [{"scheme": "pmid", "value": f"{ord(first)}{n}"}]}],
+             "indicators": {"citationImpact": {"citationCount": 1000 - n * (1 if first == "a" else 100)}}}
+            for n in range((page - 1) * size, min(page * size, most))]})
+
+    def on_flora(self, rest, params):
+        self.server.prefixes.append(self.body["prefixes"])
+        study = {"type": "replication", "year": 2015, "outcome": "failed", "doi": "10.1000/again", "url": None}
+        self.reply({"results": {"abc": [{"doi": "10.1000/Good", "record": {"replications": [study], "reproductions": [
+            {"type": "reproduction", "year": None, "outcome": "robust", "doi": None, "url": "https://osf.io/x"}]}},
+            {"doi": "10.1000/stranger", "record": {"replications": [study], "reproductions": []}}]}})
+
+    def on_inspire(self, rest, params):
+        self.reply({"hits": {"total": 1, "hits": [{"metadata": {
+            "titles": [{"title": TITLE}], "dois": [{"value": "10.1000/A"}], "arxiv_eprints": [{"value": "1901.00001"}],
+            "first_author": {"full_name": "Berg, Joyce"}, "publication_info": [{"year": 2019, "journal_title": "Phys.Rev.D"}],
+            "citation_count": 3, "document_type": ["article"], "abstracts": [{"value": "We <i>ask</i>."}]}}]}})
+
+    def on_doi(self, rest, params):
+        accept = self.headers["Accept"]
+        if "10.5000/data" in rest and "csl" in accept:
+            return self.reply(crossref("10.5000/data", "A data set about trust in 40 countries"))
+        if rest not in REGISTRY:
+            return self.reply("<!doctype html>", 404)
+        if "bibtex" in accept:
+            return self.reply(" @article{Berg_2019, title={Trust <i>and</i> R&amp;D & more}, author={Bërg, Joyce and Li, Bo}, year={2019} }")
+        if "csl" in accept:
+            return self.reply({**REGISTRY[rest], "reference": [1], "license": [2]})
+        self.reply("Berg, J. (2019). Trust &Amp; more. PeerJ, 6. Portico. https://doi.org/10.1000/good")
+
+    def on_pmc(self, rest, params):
+        if rest:
+            return self.reply(ARTICLE if ".10/" in rest else "<article><front/></article>")
+        keys = "".join(f"<Contents><Key>{params['prefix']}{n}/PMC5.{n}.xml</Key></Contents>" for n in (2, 10, 9))
+        self.reply(f'<ListBucketResult xmlns="s">{keys}</ListBucketResult>')
+
+    def on_arxiv_papers(self, rest, params):
+        self.reply(PAGE)
+
+    def on_biorxiv(self, rest, params):
+        self.reply({"collection": []})
+
+    def on_inciteful(self, rest, params):
+        """An MCP server without sessions: one request, one answer, sometimes as an event stream."""
+        tool, asked = self.body["params"]["name"], self.body["params"]["arguments"]
+        self.server.tools.append((tool, asked))
+        if self.server.busy:
+            return self.reply({"result": {"isError": True, "content": [{"type": "text", "text": self.server.busy.pop()}]}})
+        facts = {"provenance": {"graph": {"papers": 12243, "seeds_not_expanded": 1}, "graph_snapshot": "2026-10-31", "recent_tier": "2026-12-28"},
+                 "diagnostics": {"unresolved_seeds": [{"input": "10.1000/none", "reason": "not_found"}] if "10.1000/none" in asked.get("seeds", []) else []}}
+        if tool == "get_papers":  # in an order of its own, and without the second
+            rows = [{"openalex_id": name, "doi": f"10.1000/{name}", "title": f"The paper with the number {name}", "year": 2024, "venue": "Journal",
+                     "authors": ["Joyce Berg"], "cited_by_count": 9, "is_retracted": name == "W3", "abstract": "Text", "pmid": None, "pmcid": None,
+                     "best_oa": {"url": "https://example.org/x"}, "type": "article"} for name in sorted(asked["ids"], reverse=True) if name != "W2"]
+        elif tool == "connect_papers":
+            rows = [{"paper_id": f"W{n}", "doi": f"10.1000/{n}", "title": f"Paper {n}", "published_year": 2020 + n} for n in (1, 2, 3)]
+            facts |= {"paths": [["W1", "W2", "W3"]], "edges": [{"citing": "W2", "cited": "W1"}, {"citing": "W2", "cited": "W3"}]}
+        elif asked.get("analysis") == "authors":
+            rows = [{"author_id": "507", "author_name": "Joyce Berg", "num_papers": 2, "total_page_rank": 0.0235},
+                    {"author_id": "0", "author_name": "E. Unknown", "num_papers": 1, "total_page_rank": 0.01}]
+        elif asked.get("analysis") == "references":
+            rows = [{"openalex_id": "W4", "doi": None, "title": "An old paper", "year": 1950, "cited_by_count": 5}]
+        else:
+            rows = [{"paper_id": f"W{n}", "doi": f"10.1000/{n}", "title": f"The paper with the number {n}", "published_year": 2024, "journal": "Journal",
+                     "authors": ["Joyce Berg"], "num_cited_by": 1} for n in (2, 3, 1)]
+        body = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"structuredContent": {"rows": rows, **facts}}})
+        self.reply(body if tool != "get_papers" else f"event: message\ndata: {body}\n\n")
+
+    def on_files(self, rest, params):
+        if rest == "to-core":
+            return self.reply("", 302, Location="https://core.ac.uk/download/7.pdf")
+        self.reply(b"%PDF-1.4 text" if rest.endswith("paper.pdf") else "<html>Buy this</html>")
+
+
+class PapersTest(unittest.TestCase):
+    def setUp(self):
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Sources)
+        self.server.seen, self.server.broken, self.server.works, self.server.epmc = [], {}, {}, []
+        self.server.network, self.server.pulled = [], []
+        self.server.batches, self.server.times, self.server.packages, self.server.prefixes, self.server.namesakes = [], [], [], [], []
+        self.server.lines, self.server.tools, self.server.busy, self.server.titled = [], [], [], []
+        self.server.results = [work(1, TITLE, "10.1000/a", ids={"pmid": "https://pubmed.ncbi.nlm.nih.gov/11"})]
+        threading.Thread(target=self.server.serve_forever, args=(0.01,), daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.base = f"http://127.0.0.1:{self.server.server_port}"
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        environment = {"XDG_CACHE_HOME": folder.name, "XDG_CONFIG_HOME": folder.name, "PATH": os.environ["PATH"]}
+        for patch in (mock.patch.dict(os.environ, environment, clear=True), mock.patch.object(papers.time, "sleep"),
+                      mock.patch.dict(papers.URLS, {name: f"{self.base}/{name}" for name in papers.URLS}),
+                      mock.patch.object(openalex, "API", self.base + "/openalex")):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def run_cli(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = papers.main([str(arg) for arg in argv])
+        self.err = err.getvalue()
+        return code, out.getvalue()
+
+    def rows(self, *argv, code=0):
+        got, out = self.run_cli(*argv)
+        self.assertEqual(got, code, self.err)
+        return list(csv.DictReader(io.StringIO(out)))
+
+    def asked(self, name):
+        return [params for path, params, _ in self.server.seen if path.startswith("/" + name)]
+
+    # search
+
+    def test_and_beside_or_needs_brackets(self):  # the sources read `a OR b AND c` differently
+        for query in ("a OR b AND c", "a b OR c", "a OR b NOT c", "x AND (a OR b c)"):
+            with self.subTest(query), self.assertRaisesRegex(papers.Fail, "brackets"):
+                papers.translate(query)
+        for query in ("(a OR b) AND c", "a OR (b c)", "(a OR b) NOT (c OR d) e"):
+            papers.translate(query)
+
+    def test_a_long_query_is_divided_without_loss(self):
+        def finds(query, words):
+            python = re.sub(r"[a-z]", lambda m: str(m[0] in words), re.sub("(?<=.) NOT ", " AND NOT ", query))
+            return eval(re.sub("AND|OR|NOT", lambda m: m[0].lower(), python))  # noqa: S307
+
+        for query in ("(a OR b OR c OR d) AND (e OR f OR g)", "a OR b OR c OR d OR e OR f OR g", "(a OR (b c) OR d) (e OR f) NOT (g OR h)",
+                      "(a OR b) AND (c OR (d AND (e OR f OR g)))", "a b", "NOT a AND (b OR c OR d OR e OR f)"):
+            asked = papers.translate(query)
+            parts = papers.divide(asked)
+            with self.subTest(query, parts=parts):
+                self.assertLessEqual(max(len(re.findall("AND|OR|NOT", part)) for part in parts), 4)
+                for number in range(2 ** 8):
+                    words = {word for n, word in enumerate("abcdefgh") if number >> n & 1}
+                    self.assertEqual(finds(asked, words), any(finds(part, words) for part in parts), (words, parts))
+        with self.assertRaisesRegex(papers.Fail, "openaire"):
+            papers.divide("a AND b AND c AND d AND e AND f")
+
+    def test_openaire_joins_the_parts_by_citations(self):
+        rows = self.rows("search", "(a OR b OR c OR d OR e OR f)", "--sources", "openaire", "--since", "2010", "--limit", "150",
+                         "--columns", "id,title,year,authors,source,type,cited_by_count,pmid,abstract")
+        self.assertEqual(len(rows), 150)
+        self.assertEqual(rows[1], {"id": "10.1000/a1", "title": TITLE + " a 1", "year": "2019", "authors": "Joyce Berg", "source": "Journal",
+                                   "type": "article", "cited_by_count": "999", "pmid": "971", "abstract": "Text"})
+        asked = self.asked("openaire")
+        self.assertEqual([one["page"] for one in asked], ["1", "1", "2"])  # the second part has nothing more to give
+        self.assertEqual({one["fromPublicationDate"] for one in asked}, {"2010-01-01"})
+        self.assertIn("2 parts", self.err)
+
+    def test_openaire_takes_a_query_of_its_own(self):
+        self.rows("search", "--own", "openaire=a AND b AND c AND d AND e AND f", "--sources", "openaire", "--limit", "5")
+        self.assertEqual([one["search"] for one in self.asked("openaire")], ["a AND b AND c AND d AND e AND f"])
+
+    def test_query_in_the_language_of_each_source(self):
+        query = '("trust game" OR reciprocity) culture NOT monkeys'
+        self.assertEqual(papers.translate(query), '("trust game" OR reciprocity) AND culture NOT monkeys')
+        self.assertEqual(papers.translate(query, lambda t: "all:" + t, "ANDNOT"),
+                         '(all:"trust game" OR all:reciprocity) AND all:culture ANDNOT all:monkeys')
+        self.assertEqual(papers.translate("a AND NOT b"), "a NOT b")
+        self.assertEqual(papers.translate("a AND (b OR c)"), "a AND (b OR c)")
+
+    def test_a_broken_query_is_refused_before_any_request(self):
+        for query in ("(a OR b", '"a b', "a or b"):
+            with self.subTest(query):
+                self.assertEqual(self.run_cli("search", query)[0], 1)
+                self.assertEqual(self.server.seen, [])
+
+    def test_sources_are_merged_and_completed(self):
+        self.server.epmc = [{"id": "12", "pmid": "12", "title": "Another paper about money", "abstractText": "<h4>Aim</h4>Found."}]
+        self.server.results[0]["abstract_inverted_index"] = {"Known": [0]}
+        out = self.folder / "found.csv"
+        self.assertEqual(self.run_cli("search", "trust", "--out", out)[0], 0, self.err)
+        rows = list(csv.DictReader(out.open()))
+        self.assertEqual([(r["id"], r["found_in"], r["abstract"]) for r in rows],
+                         [("W1", "openalex+s2+pubmed", "Known"), ("W2", "pubmed", "AIM: We ask.")])
+        self.assertEqual([r["is_retracted"] for r in rows], ["False", "True"])
+        self.assertEqual(self.rows("search", "trust", "--sources", "pubmed", "--columns", "year"), [{"year": "2019"}] * 2)
+        self.assertIn("# pubmed: 2 of 812 read | trust[tiab]", self.err)
+        self.assertIn('pubmed ignored: "odd phrase"', self.err)
+
+    def test_years_reach_every_source(self):
+        self.rows("search", "trust", "--sources", "openalex,pubmed,europepmc,arxiv,econbiz,eric,crossref,inspire", "--since", "2010", "--until", "2020")
+        self.assertEqual(self.asked("openalex")[0]["filter"], "publication_year:2010-2020")
+        self.assertIn("2010:2020[dp]", self.asked("pubmed")[0]["term"])
+        self.assertIn("PUB_YEAR:[2010 TO 2020]", self.asked("europepmc")[0]["query"])
+        self.assertIn("submittedDate:[201001010000 TO 202012312359]", self.asked("arxiv")[0]["search_query"])
+        self.assertIn("date:[2010 TO 2020]", self.asked("econbiz")[0]["q"])
+        self.assertIn("publicationdateyear:[2010 TO 2020]", self.asked("eric")[0]["search"])
+        self.assertEqual(self.asked("crossref")[0]["filter"], "from-pub-date:2010,until-pub-date:2020")
+        self.assertTrue(self.asked("inspire")[0]["q"].endswith("and date >= 2010 and date <= 2020"))
+
+    def test_crossref_and_inspire(self):
+        rows = self.rows("search", '("trust game" OR reciprocity) AND culture NOT (monkeys OR apes)', "--sources", "crossref,inspire")
+        self.assertEqual(self.asked("crossref")[0]["query.bibliographic"], "trust game reciprocity culture")
+        self.assertEqual(self.asked("inspire")[0]["q"], '((title "trust game" or abstract "trust game") or (title reciprocity or abstract '
+                         "reciprocity)) and (title culture or abstract culture) not ((title monkeys or abstract monkeys) or (title apes or abstract apes))")
+        self.assertEqual({row["found_in"] for row in rows}, {"crossref", "inspire"})
+        self.assertIn("Phys.Rev.D", [row["source"] for row in rows])
+
+    def test_semantic_scholar_belongs_to_the_default(self):
+        self.rows("search", "trust")
+        self.assertIn("# s2: 1 of 1 read", self.err)
+
+    def test_exports_of_the_user_join_the_search(self):
+        ris, nbib, bib, wrong = (self.folder / name for name in ("scopus.ris", "ovid.nbib", "own.bib", "table.txt"))
+        ris.write_text("\ufeffTY  - JOUR\nTI  - A study that only Scopus\n knows\nAU  - Li, Bo\nPY  - 2020/05/01\nJO  - Journal\n"
+                       "DO  - https://doi.org/10.1000/ONLY\nAB  - Text\nER  - \n\nTY  - JOUR\nT1  - Another paper about money\nDO  - 10.1000/b\nER  - \n",
+                       encoding="utf-8")
+        nbib.write_text("PMID- 11\nTI  - Trust and reciprocity in\n      small societies.\nFAU - Berg, Joyce\nAU  - Berg J\nDP  - 2019 Jun\n"
+                        "LID - 10.1000/a [doi]\n")
+        bib.write_text("@article{x, title={A paper of my own library}, author={Li, Bo and Berg, Joyce}, year={2018}, doi={10.1000/own}}")
+        log = self.folder / "log.md"
+        out = self.folder / "all.csv"
+        self.assertEqual(self.run_cli("search", "trust", "--sources", "pubmed", "--add", ris, "--add", nbib, "--add", bib, "--log", log,
+                                      "--out", out)[0], 0, self.err)
+        rows = {row["doi"]: row for row in csv.DictReader(out.read_text().splitlines())}
+        self.assertEqual({doi: row["found_in"] for doi, row in rows.items()},
+                         {"10.1000/a": "pubmed+ovid.nbib", "10.1000/b": "pubmed+scopus.ris", "10.1000/only": "scopus.ris", "10.1000/own": "own.bib"})
+        self.assertEqual([rows["10.1000/only"][name] for name in ("title", "authors", "year", "source", "abstract")],
+                         ["A study that only Scopus knows", "Bo Li", "2020", "Journal", "Text"])
+        self.assertEqual(rows["10.1000/own"]["authors"], "Bo Li; Joyce Berg")
+        self.assertIn("| scopus.ris | `export file` | all | 2 | 2 |", log.read_text())
+        self.server.seen.clear()
+        self.assertEqual(len(self.rows("search", "--add", ris, "--known", "10.1000/only")), 2)
+        self.assertEqual(self.asked("pubmed"), [])
+        self.assertIn("known papers found: 1 of 1", self.err)
+        wrong.write_text("a;b;c")
+        self.rows("search", "--add", wrong, code=1)
+        self.assertIn("neither RIS nor BibTeX", self.err)
+
+    # network, path and map
+
+    def test_network_shows_what_surrounds_the_seeds(self):
+        log = self.folder / "log.md"
+        rows = self.rows("network", "10.1000/seed", "pmid:7", "arXiv:1706.03762", "--show", "citing", "--since", "2024", "--title", "trust game",
+                         "--log", log, "--columns", "id,title,year,doi,oa_url,is_retracted,cited_by_count,abstract,found_in")
+        self.assertEqual(self.server.tools, [
+            ("explore_citation_network", {"seeds": ["10.1000/seed", "pmid:7", "10.48550/arxiv.1706.03762"], "analysis": "similar", "limit": 100,
+                                          "year_from": 2024, "title_all": ["trust", "game"]}),
+            ("get_papers", {"ids": ["W2", "W3", "W1"]})])
+        self.assertEqual([row["id"] for row in rows], ["W2", "W3", "W1"])  # the order of the view, not of the records
+        self.assertEqual([row["is_retracted"] for row in rows], ["False", "True", "False"])
+        self.assertEqual({**rows[1]}, {"id": "W3", "title": "The paper with the number W3", "year": "2024", "doi": "10.1000/w3", "oa_url":
+                         "https://example.org/x", "is_retracted": "True", "cited_by_count": "9", "abstract": "Text", "found_in": "inciteful"})
+        self.assertRegex(self.err, "12,243 papers.*2026-12-28")
+        self.assertRegex(log.read_text(), r"inciteful citing \| `.*trust game.*2026-12-28.*` \| 2024- \| 12243 \| 3 \|")
+        self.assertEqual(self.asked("openalex"), [])  # the records are complete
+
+    def test_network_names_people_and_lost_seeds(self):
+        rows = self.rows("network", "10.1000/seed", "10.1000/none", "--show", "authors")
+        self.assertEqual(rows, [{"id": "A507", "name": "Joyce Berg", "papers": "2", "weight": "0.0235"},
+                                {"id": "", "name": "E. Unknown", "papers": "1", "weight": "0.01"}])
+        self.assertRegex(self.err, "WARNING: 1 of the seeds .* too often")
+        self.assertIn("not in the network: 10.1000/none", self.err)
+
+    def test_network_refuses_what_a_view_cannot_do(self):
+        for argv in (["--show", "similar", "--since", "2020"], ["--show", "cited", "--title", "x"], ["--show", "authors", "--exclude", "x.csv"],
+                     ["--limit", "101"]):
+            with self.subTest(argv):
+                self.rows("network", "10.1000/seed", *argv, code=1)
+        self.assertEqual(self.server.tools, [])
+        self.rows("network", "10.1000/seed")
+        self.assertEqual(self.server.tools[0], ("find_similar_papers", {"seeds": ["10.1000/seed"], "limit": 100}))
+
+    def test_a_refusal_is_not_saved(self):
+        self.server.busy = ["Rate limit reached"]
+        self.rows("network", "10.1000/seed", code=1)
+        self.assertIn("Rate limit reached", self.err)
+        self.assertEqual(len(self.rows("network", "10.1000/seed")), 3)
+
+    def test_path_names_the_direction_of_each_citation(self):
+        rows = self.rows("path", "10.1000/1", "10.1000/3")
+        self.assertEqual([(row["path"], row["step"], row["id"], row["relation"]) for row in rows],
+                         [("1", "1", "W1", "is cited by the next"), ("1", "2", "W2", "cites the next"), ("1", "3", "W3", "")])
+
+    def test_map_draws_the_citations_between_the_included_papers(self):
+        found, marks, out = (self.folder / name for name in ("found.csv", "marks.csv", "map.html"))
+        with found.open("w", newline="") as stream:
+            writer = csv.DictWriter(stream, papers.COLUMNS)
+            writer.writeheader()
+            for name, year in (("c7", 2020), ("p1", 2010), ("p3", 2011), ("c1", 2021), ("alone", 2015)):
+                writer.writerow({"id": f"10.1000/{name}", "doi": f"10.1000/{name}", "title": f"A <script> in the title of {name}", "year": year,
+                                 "authors": "Joyce Berg; Bo Li", "cited_by_count": 9, "is_retracted": str(name == "p3")})
+        self.server.broken = {"/openalex/works": 400}
+        self.assertEqual(self.run_cli("map", found, "--out", out)[0], 0, self.err)
+        self.assertRegex(self.err, "WARNING: citations from Semantic Scholar and Crossref.*400")
+        page = out.read_text(encoding="utf-8")
+        self.assertEqual(page.count("<path "), 1)  # c7 cites p1; p3 has no DOI there; what c1 cites is not in the file
+        self.assertNotIn("<script> in", page)
+        self.assertRegex(page, r'class="pulled"><title>Berg 2011 RETRACTED:')
+        self.assertNotRegex(page, r"(?:src|@import)[=\s]")
+        self.assertIn("# map: 5 papers, 1 citations between them", self.err)
+        self.assertIn("# no link to the others: 10.1000/c1 Berg 2021\n", self.err)
+        self.assertRegex(self.err, "no reference list.*10.1000/alone")
+        self.assertIn("not among them, but cited by several of them:\n#   by 2: 10.1000/seed", self.err)  # c1 and c7 cite it
+        marks.write_text("id,mark\n10.1000/c7,include\n10.1000/c1,exclude\n")
+        self.assertEqual(self.run_cli("map", found, "--marks", marks, "--out", out)[0], 0, self.err)
+        self.assertEqual(out.read_text(encoding="utf-8").count("<circle "), 1)
+
+    def test_map_takes_the_citations_from_openalex_alone(self):
+        found, out = self.folder / "found.csv", self.folder / "map.html"
+        found.write_text("id,doi,title,authors,cited_by_count,year,is_retracted\n"
+                         + "".join(f"W{n},10.1000/{n},Paper {n},Joyce Berg,1,2019,False\n" for n in (1, 2, 3, 4)))
+        self.server.network = [cites(1, "1", 2, 8, 9), cites(2, "2", 8), cites(3, "3", 7), cites(4, "4")]
+        self.assertEqual(self.run_cli("map", found, "--out", out)[0], 0, self.err)
+        self.assertEqual(out.read_text(encoding="utf-8").count("<path "), 1)
+        self.assertIn("not among them, but cited by several of them:\n#   by 2: 10.1000/w8 The work W8\n", self.err)
+        self.assertIn("# no link to the others: W3 Berg 2019\n", self.err)  # nobody knows whether W4 cites one
+        self.assertIn("so lines are missing: W4 Berg 2019\n", self.err)
+        self.assertEqual(self.asked("crossref") + self.asked("s2"), [])
+
+    # rank
+
+    def screening(self):
+        texts = {"a": "Trust game in villages", "b": "Protein folding of yeast", "c": "Trust game with farmers", "d": "Protein folding in mice",
+                 "e": "Weather of the past", "f": "Trust game among farmers", "g": "Weather and rain"}
+        found = self.folder / "found.csv"
+        with found.open("w", newline="") as stream:
+            writer = csv.DictWriter(stream, papers.COLUMNS)
+            writer.writeheader()
+            writer.writerows({"id": f"10.1000/{name}", "doi": f"10.1000/{name}", "title": text, "year": 2019, "is_retracted": "False",
+                              "abstract": text} for name, text in texts.items())
+        return found, self.folder / "marks.csv"
+
+    def ranked(self, *argv):
+        return "".join(row["id"][-1] for row in self.rows("rank", *argv))
+
+    def test_marks_decide_what_comes_next(self):
+        found, marks = self.screening()
+        self.assertEqual(self.ranked(found, "--marks", marks), "abcdefg")  # nothing marked: the order of the search
+        marks.write_text("id,mark,reason\n10.1000/a,include,\n10.1000/b,exclude,topic\n10.1000/e,Unsure,\n")
+        self.assertEqual(self.ranked(found, "--marks", marks, "--limit", "2"), "cf")
+        self.assertIn("7 papers: 1 included, 1 unsure, 1 excluded (topic 1), 4 to screen; 2 in a row not included", self.err)
+        self.assertEqual(self.ranked(found, "--marks", marks), "cfdg")
+        marks.write_text("id,mark\n10.1000/a,exclude\n10.1000/b,include\n10.1000/a,exclude\n")
+        self.ranked(found, "--marks", marks)
+        self.assertIn("; 1 in a row not included", self.err)
+        marks.write_text("id,mark\n10.1000/a,perhaps\n")
+        self.rows("rank", found, "--marks", marks, code=1)
+        self.assertIn("include, exclude or unsure", self.err)
+        marks.write_text("id,mark\n10.1000/nowhere,include\n")
+        self.ranked(found, "--marks", marks)
+        self.assertIn("not in the files: 10.1000/nowhere", self.err)
+
+    def test_rank_uses_shared_references(self):
+        found, marks = self.screening()
+        self.assertEqual(self.ranked(found, "--marks", marks), "abcdefg")
+        self.assertFalse([path for path, *_ in self.server.seen if "openalex" in path])  # nothing to learn from yet
+        self.server.network = [cites(1, "a", 90, 91), cites(4, "d", 92), cites(7, "g", 90, 91)]
+        marks.write_text("id,mark\n10.1000/a,include\n10.1000/b,exclude\n")
+        self.assertEqual(self.ranked(found, "--marks", marks)[:2], "cg")  # the words alone: c, f, e, d, g
+        self.assertIn("cited works known for 3 of 7 papers", self.err)
+
+    def test_rank_goes_on_without_openalex(self):
+        found, marks = self.screening()
+        marks.write_text("id,mark\n10.1000/a,include\n10.1000/b,exclude\n")
+        self.server.broken["openalex"] = 403
+        self.assertEqual(self.ranked(found, "--marks", marks), "cfedg")
+        self.assertRegex(self.err, "WARNING: ranked by title and abstract only")
+
+    def test_map_names_retracted_sources_and_teams(self):
+        found, out = self.screening()[0], self.folder / "map.html"
+        self.server.network = [cites(1, "a", 90, 91, by=(1, 2)), cites(2, "b", 91, by=(2, 3)), cites(3, "c", 90, by=(3,)), cites(4, "d", by=(4,))]
+        self.server.pulled = [{"id": "https://openalex.org/W90", "doi": "https://doi.org/10.1000/w90", "display_name": "Made-up data"}]
+        self.assertEqual(self.run_cli("map", found, "--out", out)[0], 0, self.err)
+        self.assertIn("# retracted, but cited by 10.1000/a No author 2019, 10.1000/c No author 2019: 10.1000/w90 Made-up data", self.err)
+        self.assertIn("# joined by shared authors, 3 of 7: 10.1000/a No author 2019, 10.1000/b No author 2019, 10.1000/c No author 2019\n", self.err)
+        self.server.broken["openalex"] = 403
+        self.assertEqual(self.run_cli("map", found, "--out", out, "--fresh")[0], 0, self.err)
+        self.assertRegex(self.err, "WARNING: retracted sources and shared authors not checked")
+
+    def test_a_mark_holds_when_a_later_search_gives_the_paper_another_id(self):
+        found, marks = self.screening()
+        later = self.folder / "later.csv"
+        later.write_text("id,doi,title,year,is_retracted\nW9,10.1000/a,Trust game in villages,2019,True\n")
+        marks.write_text("id,mark\n10.1000/a,include\n")
+        rows = self.rows("rank", later, found, "--marks", marks, "--columns", "id,found_in,is_retracted")
+        self.assertNotIn("W9", [row["id"] for row in rows])
+        self.assertEqual({row["is_retracted"] for row in rows}, {"False"})
+        marks.write_text("id,mark\nW9,exclude\n")
+        self.assertNotIn("a", self.ranked(later, found, "--marks", marks))
+
+    def test_tables_saved_by_excel(self):
+        found, marks = self.screening()
+        found.write_text(found.read_text(), encoding="utf-8-sig")
+        marks.write_text("id,mark\n10.1000/a,include\n", encoding="utf-8-sig")
+        self.assertEqual(len(self.ranked(found, "--marks", marks)), 6)
+        self.assertEqual(self.rows("search", "trust", "--sources", "s2", "--exclude", found), [])
+        (self.folder / "a.txt").write_text("we asked 128 people in all")
+        marks.write_text("file,quote\na.txt,asked 128 people in all\n", encoding="utf-8-sig")
+        self.assertEqual(self.rows("quotes", marks)[0]["verdict"], "found")
+
+    # similar
+
+    def test_papers_that_are_cited_together(self):
+        self.server.works["W5"] = {"id": "https://openalex.org/W5", "doi": "https://doi.org/10.1000/seed"}
+        log = self.folder / "log.md"
+        rows = self.rows("similar", "W5", "pmid:7", "arXiv:1706.03762", "--log", log)
+        self.assertEqual(self.server.batches[0], ["DOI:10.1000/seed", "PMID:7", "ARXIV:1706.03762"])
+        self.assertEqual([len(batch) for batch in self.server.batches[1:3]], [50, 10])  # longer requests lose references
+        self.assertEqual([row["id"] for row in rows], ["10.1000/c7", "10.1000/p1", "10.1000/p3", "10.1000/p2",
+                                                   "10.1000/c1", "10.1000/c2", "10.1000/c3", "10.1000/p9"])
+        self.assertEqual(rows[-2]["title"], "A paper that only the registry knows")
+        self.assertIn("not in Semantic Scholar: arXiv:1706.03762", self.err)
+        self.assertIn("56 of 60 citing works", self.err)
+        self.assertEqual([len(params["filter"].split(",")) for params in self.asked("crossref")], [50, 7, 1])
+        self.assertIn("| s2 citations |", log.read_text())
+        out = self.folder / "first.csv"
+        self.run_cli("similar", "10.1000/seed", "pmid:7", "--limit", "1", "--out", out)
+        self.assertEqual([row["id"] for row in self.rows("similar", "10.1000/seed", "pmid:7", "--exclude", out, "--limit", "1")], ["10.1000/p1"])
+        self.rows("similar", "nonsense", code=1)
+
+    def test_seeds_that_are_cited_very_often(self):
+        with mock.patch.object(papers, "CITATIONS", 61, create=True):  # an answer of this size is cut
+            self.rows("similar", "10.1000/seed", "pmid:7")
+        self.assertEqual(self.server.batches[:3], [["DOI:10.1000/seed", "PMID:7"], ["DOI:10.1000/seed"], ["PMID:7"]])
+
+    def test_identifiers_join_records_through_a_third_one(self):
+        lists = [("openalex", [{"doi": "10.1000/a", "title": "First name of the work"}]), ("pubmed", [{"pmid": "5", "title": "Other name"}]),
+                 ("europepmc", [{"doi": "10.1000/A", "pmid": "5", "title": "First name of the work"}])]
+        self.assertEqual([row["found_in"] for row in papers.merge(lists)], ["openalex+pubmed+europepmc"])
+
+    def test_the_same_title_joins_only_without_conflict(self):
+        paper = {"title": TITLE, "authors": "Joyce Berg", "year": 2019}
+        self.assertEqual(len(papers.merge([("openalex", [{**paper, "doi": "10.1000/a"}]), ("econbiz", [{**paper, "year": 2020}])])), 1)
+        two = papers.merge([("openalex", [{**paper, "doi": "10.1000/a", "id": "W1"}]), ("arxiv", [{**paper, "doi": "10.48550/x"}])])
+        self.assertEqual([(row["id"], row["same_title_as"]) for row in two], [("W1", "10.48550/x"), ("10.48550/x", "W1")])
+        for other in ({**paper, "authors": "Bo Li"}, {**paper, "year": 2015}, {**paper, "authors": ""}, {**paper, "year": None}):
+            self.assertEqual(len(papers.merge([("openalex", [paper]), ("econbiz", [other])])), 2)
+        short = {"title": "Editorial", "authors": "Joyce Berg", "year": 2019}
+        self.assertEqual(len(papers.merge([("openalex", [short]), ("econbiz", [short])])), 2)
+
+    def test_a_failed_source_is_named_and_the_rest_is_kept(self):
+        self.server.broken = {"/pubmed": 500}
+        log = self.folder / "log.md"
+        self.assertEqual(len(self.rows("search", "trust", "--log", log)), 1)
+        self.assertIn("WARNING: NOT SEARCHED pubmed", self.err)
+        self.assertIn("| pubmed | `trust` | all | failed | 0 |", log.read_text())
+        self.server.broken = {"/pubmed": 500, "/openalex": 400, "/s2": 400, "/openaire": 400}
+        self.rows("search", "trust", "--fresh", code=1)
+
+    def test_a_page_for_people_is_a_failure(self):
+        with mock.patch.object(Sources, "on_eric", lambda self, *_: self.reply("<html>Are you human?</html>")):
+            self.rows("search", "trust", "--sources", "eric,openalex")
+        self.assertIn("NOT SEARCHED eric: eric: the answer is not JSON", self.err)
+
+    def test_log_excluded_and_known_papers(self):
+        out, log = self.folder / "one.csv", self.folder / "log.md"
+        self.run_cli("search", "trust", "--out", out, "--log", log, "--known", "10.1000/A", "pmid:99")
+        self.assertIn("known papers found: 1 of 2", self.err)
+        self.assertIn("known papers not found: pmid:99", self.err)
+        self.assertEqual(self.rows("search", "trust", "--exclude", out, "--log", log), [])
+        text = log.read_text()
+        self.assertEqual(text.count("| UTC |"), 1)
+        self.assertEqual(text.count("| pubmed | `trust[tiab]` | all | 812 | 2 |"), 2)
+
+    def test_own_query_goes_out_unchanged(self):
+        self.rows("search", "--sources", "pubmed", "--own", "pubmed=trust[mh] AND x")
+        self.assertEqual(self.asked("pubmed")[0]["term"], "trust[mh] AND x")
+
+    def test_a_second_run_asks_nothing(self):
+        self.rows("search", "trust")
+        self.server.seen.clear()
+        self.rows("search", "trust")
+        self.assertEqual(self.server.seen, [])
+
+    # read
+
+    def test_newest_article_xml_becomes_text(self):
+        self.server.epmc = [{"doi": "10.1000/a", "pmcid": "PMC5", "title": TITLE}]
+        row, = self.rows("read", "10.1000/a", "--folder", self.folder)
+        self.assertEqual((row["status"], row["route"]), ("full text", "PMC"))
+        self.assertEqual(row["sections"], "3 Abstract; 5 Methods")
+        text = Path(row["file"]).read_text()
+        self.assertIn("## Methods\nWe asked 28.5% of the people x.\n### Sample\nForty.\nTable 1\na | b\n", text)
+        self.assertNotIn("A reference", text)
+
+    def test_arxiv_page_becomes_text(self):
+        row, = self.rows("read", "https://arxiv.org/abs/1901.00001v2", "--folder", self.folder)
+        lines = Path(row["file"]).read_text().splitlines()[2:]
+        self.assertEqual(lines, ["## Abstract", "We x^2 it.", "## 1 Methods", "Done.", "After."])
+
+    def test_landing_page_is_no_pdf_and_a_pdf_is_kept(self):
+        place = {"is_oa": True, "pdf_url": self.base + "/files/landing", "landing_page_url": self.base + "/files/x.html"}
+        self.server.works["10.1000/a"] = work(1, TITLE, "10.1000/a", locations=[place, {"is_oa": True, "pdf_url": self.base + "/files/paper.pdf"}])
+        with mock.patch.object(papers.shutil, "which", return_value=None):
+            row, = self.rows("read", "10.1000/a", "--folder", self.folder)
+        self.assertEqual(row["status"], "PDF file")
+        self.assertTrue(Path(row["file"]).read_bytes().startswith(b"%PDF"))
+
+    def test_files_of_the_same_name_stay_apart(self):
+        for name in ("a", "b"):
+            (self.folder / name).mkdir()
+            (self.folder / name / "paper.pdf").write_bytes(b"%PDF")
+        with mock.patch.object(papers, "pdf_lines", lambda file: [f"text of {file.parent.name}"]):
+            rows = self.rows("read", self.folder / "a/paper.pdf", self.folder / "b/paper.pdf", "--folder", self.folder)
+        self.assertEqual([Path(row["file"]).read_text().splitlines()[-1] for row in rows], ["text of a", "text of b"])
+
+    def test_a_pdf_that_takes_too_long(self):
+        (self.folder / "own.pdf").write_bytes(b"%PDF")
+        with mock.patch.object(papers.shutil, "which", return_value="x"), \
+                mock.patch.object(papers.subprocess, "run", side_effect=papers.subprocess.TimeoutExpired("x", 1)):
+            row, = self.rows("read", self.folder / "own.pdf", "--folder", self.folder)
+        self.assertEqual(row["status"], "unknown")
+
+    def test_no_full_text_is_told_apart(self):
+        self.server.works["10.1000/a"] = work(1, TITLE, "10.1000/a", abstract_inverted_index={"Known": [0]},
+                                           locations=[{"is_oa": True, "pdf_url": self.base + "/files/paper.pdf"}])
+        cases = ((404, "abstract only", ""), (403, "abstract only", "open it by hand"), (429, "unknown", "try again later"))
+        for code, status, note in cases:
+            with self.subTest(code):
+                self.server.broken = {"/files": code}
+                row, = self.rows("read", "10.1000/a", "--folder", self.folder, "--fresh")
+                self.assertEqual(row["status"], status)
+                self.assertIn(note, row["note"])
+                self.assertIn("Known", Path(row["file"]).read_text())
+        self.assertIn("no full text for 1 of 1", self.err)
+
+    def test_text_of_another_version_is_named(self):
+        self.server.works["10.1000/draft"] = work(1, TITLE, "10.1000/pulled", ids={"pmcid": "https://pmc/PMC5"})
+        row, = self.rows("read", "10.1000/draft", "--folder", self.folder)
+        self.assertIn("text of 10.1000/pulled", row["note"])
+
+    def test_library_link_and_email_only_when_set(self):
+        self.rows("read", "10.1000/a", "--folder", self.folder)
+        self.assertEqual(self.asked("unpaywall"), [])
+        with mock.patch.dict(os.environ, {"LIBRARY_LINK": "https://proxy.example/login?url=https://doi.org/{doi}"}):
+            row, = self.rows("read", "10.1000/a", "--folder", self.folder)
+        self.assertEqual(row["link"], "https://proxy.example/login?url=https://doi.org/10.1000/a")
+
+    # Semantic Scholar, CORE, and papers without a DOI
+
+    def keys(self, **keys):
+        file = self.folder / "environment.d" / "academic-research.conf"
+        file.parent.mkdir()
+        file.write_text("".join(f"{name}={value}\n" for name, value in keys.items()))
+
+    def sent(self, start):
+        return [headers for path, _, headers in self.server.seen if path.startswith(start)]
+
+    def test_semantic_scholar_and_core_search(self):
+        self.keys(S2_API_KEY="secret-s", CORE_API_KEY="'secret-c'")
+        rows = self.rows("search", '("trust game" OR AND-gate) AND culture NOT monkeys', "--sources", "s2,core", "--since", "2010",
+                         "--until", "2020", "--limit", "102", "--columns", "id,pmid,pmcid,oa_url,found_in,cited_by_count,type")
+        self.assertEqual(self.asked("s2")[0]["query"], '("trust game" | "AND-gate") + culture -monkeys')
+        self.assertEqual((self.asked("s2")[0]["year"], self.asked("s2")[0]["sort"]), ("2010-2020", "citationCount:desc"))
+        self.assertEqual(self.asked("core")[0]["q"],
+                         '(("trust game" OR AND-gate) AND culture NOT monkeys) AND yearPublished>=2010 AND yearPublished<=2020')
+        self.assertEqual([(p.get("offset"), p["limit"]) for p in self.asked("core")], [("0", "100"), ("100", "2")])
+        self.assertEqual(len(rows), 103)
+        self.assertIn({"id": "10.1000/a", "pmid": "11", "pmcid": "PMC5", "oa_url": "", "found_in": "s2", "cited_by_count": "9",
+                       "type": "journal article"}, rows)
+        self.assertIn("https://core.ac.uk/download/101.pdf", [row["id"] for row in rows])
+        self.assertEqual({h.get("Authorization") for h in self.sent("/core")}, {"Bearer secret-c"})
+        self.assertEqual({h.get("X-Api-Key") for h in self.sent("/s2")}, {"secret-s"})
+        self.assertFalse([h for h in self.sent("/openalex") + self.sent("/europepmc") if "secret" in str(h)])
+
+    def test_a_refusal_names_the_missing_key(self):
+        self.server.broken = {"/s2": 429, "/core": 401}
+        self.rows("search", "trust", "--sources", "s2,core,eric")
+        self.assertIn("NOT SEARCHED s2: 127.0.0.1", self.err)
+        self.assertIn("set S2_API_KEY", self.err)
+        self.assertIn("set CORE_API_KEY", self.err)
+        self.assertEqual(self.sent("/core")[0].get("Authorization"), None)
+
+    def test_semantic_scholar_gets_more_tries(self):
+        self.server.broken = {"/s2": [429] * 6, "/eric": [503] * 6}
+        self.assertEqual(len(self.rows("search", "trust", "--sources", "s2,eric")), 1)
+        self.assertIn("NOT SEARCHED eric", self.err)
+        self.assertNotIn("NOT SEARCHED s2", self.err)
+
+    def test_core_texts_come_in_one_request(self):
+        self.keys(CORE_API_KEY="secret-c")
+        rows = self.rows("read", "10.1000/a", "10.1000/b", "10.1000/c", "10.1000/d", "--folder", self.folder)
+        self.assertEqual([(row["status"], row["route"]) for row in rows],
+                         [("full text", "CORE"), ("nothing", ""), ("nothing", ""), ("full text", "CORE")])
+        self.assertIn("open it by hand: https://core.ac.uk/download/77.pdf", rows[1]["note"])
+        self.assertEqual(Path(rows[0]["file"]).read_text().splitlines()[2:], ["## Methods", "We asked."])
+        self.assertEqual([params["q"] for params in self.asked("core") if params],
+                         ['doi:"10.1000/a" OR doi:"10.1000/b" OR doi:"10.1000/c" OR doi:"10.1000/d"'])
+        saved = "".join(gzip.decompress(f.read_bytes()).decode() for f in openalex.cache_folder().iterdir()
+                        if f.name != "turns.sqlite")
+        self.assertNotIn("secret", saved + self.err + str(rows))
+
+    def test_a_core_that_hangs_is_asked_twice_only(self):
+        self.server.broken = {"/core": 500}
+        self.rows("search", "trust", "--sources", "core", code=1)
+        self.assertEqual(len(self.sent("/core")), 2)
+
+    def test_a_redirect_goes_without_the_key(self):
+        self.keys(CORE_API_KEY="secret-c")
+        papers.fetch(openalex.Run(True), "core", "/moved")
+        self.assertEqual([h.get("Authorization") for h in self.sent("/core") + self.sent("/files")], ["Bearer secret-c", None])
+
+    def test_core_files_only_through_its_interface(self):
+        self.server.works["10.1000/a"] = work(1, TITLE, "10.1000/a", locations=[{"is_oa": True, "pdf_url": self.base + "/files/to-core"}])
+        for raw in ("https://core.ac.uk/download/pdf/7.pdf", "10.1000/a"):
+            row, = self.rows("read", raw, "--folder", self.folder)
+            self.assertIn("open it by hand", row["note"])
+        self.assertEqual(self.sent("/core"), [])
+        self.keys(CORE_API_KEY="secret-c")
+        row, = self.rows("read", "https://core.ac.uk/download/pdf/7.pdf", "--folder", self.folder)
+        self.assertEqual((row["status"], Path(row["file"]).read_text().splitlines()[-1]), ("full text", "We asked."))
+        row, = self.rows("read", "https://core.ac.uk/download/8.pdf", "--folder", self.folder)
+        self.assertIn("open it by hand", row["note"])
+
+    def test_new_papers_from_nep_reports(self):
+        rows = self.rows("search", "--sources", "nep", "--own", "nep=exp,lab", "--since", "2020", "--columns", "id,year,abstract,found_in")
+        self.assertEqual(rows, [{"id": "https://d.repec.org/n?u=RePEc:x:y:1", "year": "2026", "abstract": "Text", "found_in": "nep"}])
+        self.assertIn("exp of 2026-12-21, lab of 2026-12-21", self.err)
+        self.rows("search", "trust", "--sources", "nep,eric")
+        self.assertIn("NOT SEARCHED nep: it has no search", self.err)
+        self.rows("search", "--sources", "nep", "--own", "nep=exp,typo", code=1)
+        self.assertIn("nep: no report typo", self.err)
+
+    def test_semantic_scholar_links_come_in_one_request_also_without_a_key(self):
+        with mock.patch.object(papers, "pdf_lines", lambda file: ["text"]):
+            rows = self.rows("read", "10.1000/r", "10.1000/s", "10.1000/t", "--folder", self.folder)
+            self.assertEqual([row["status"] for row in rows], ["nothing", "full text", "nothing"])
+            self.assertEqual(self.server.batches, [["DOI:10.1000/r", "DOI:10.1000/s", "DOI:10.1000/t"]])
+            self.server.broken = {"/files": 403}
+            row, = self.rows("read", "10.1000/s", "--folder", self.folder, "--fresh")
+            self.assertIn("open it by hand: http", row["note"])
+            self.server.broken = {"/s2": 429}
+            row, = self.rows("read", "10.1000/s", "--folder", self.folder, "--fresh")
+        self.assertEqual(row["status"], "nothing")
+        self.assertIn("WARNING: Semantic Scholar was not asked for open copies", self.err)
+        self.assertIn("set S2_API_KEY", self.err)
+
+    def test_a_paper_without_a_doi_is_read_by_its_address(self):
+        address = self.base + "/files/paper.pdf"
+        hit = {"title": TITLE, "identifier_url": ["https://example.org/page", address]}
+        with mock.patch.object(Sources, "on_econbiz", lambda self, *_: self.reply({"hits": {"total": 1, "hits": [hit]}})):
+            row, = self.rows("search", "trust", "--sources", "econbiz", "--columns", "id,oa_url")
+        self.assertEqual(row, {"id": address, "oa_url": address})
+        with mock.patch.object(papers, "pdf_lines", lambda file: ["## Results", "# Observations", "text"]):  # the second is a line of a table
+            for raw in (row["id"], self.base + "/files/10.1000/zz/paper.pdf"):
+                read, = self.rows("read", raw, "--folder", self.folder)
+                self.assertEqual((read["status"], read["sections"]), ("full text", "3 Results"))
+        self.assertEqual(self.rows("read", "no paper", "--folder", self.folder)[0]["status"], "not an identifier")
+
+    def test_headings_of_a_pdf(self):
+        body = "\n".join(["Some words of the text that fill the line to its end and go on in the next"] * 9)
+        text = "\n\n".join([
+            "1 University of X, Berlin, Germany\n2 Department of Y, Paris, France\n3 Institute of Z, Rome, Italy", "Abstract", body, "1\n\nIntroduction", body,
+            "2. A Simple Model", body, "2.1 Players and payoffs", body, "1. First point of a list\n2. Second point of a list\n3. Third point of a list\n4. Fourth", body,
+            "3. Results and Discussion", body, "Model", body, "ACKNOWLEDGMENTS", body, "References", body, "4. Smith, J. A paper", body])
+        marked = [line for line in papers.text_lines(text) if line[0] == "#"]
+        self.assertEqual(marked, ["## Abstract", "## Introduction", "## 2. A Simple Model", "### 2.1 Players and payoffs",
+                                  "## 3. Results and Discussion", "## ACKNOWLEDGMENTS", "## References"])
+        self.assertEqual(essence_of(papers.text_lines(text)), essence_of(text.splitlines()))  # only marks are added
+        roman = "\n\n".join(f"{number}. {title}\n\n{body}" for number, title in (("I", "Theory of Trust"), ("II", "Our Test"), ("III", "What We Learn")))
+        self.assertEqual(sum(line.startswith("## ") for line in papers.text_lines(roman)), 3)
+        self.assertEqual([line for line in papers.text_lines("1. One thing\n\n2. Another thing") if line[0] == "#"], [])
+
+    # quotes
+
+    def test_a_quote_over_a_page_turn(self):
+        pages = [f"Berg, Li and Chan\n\n{start}\n\nTable {n}\n\n{n * 7}\n\nwe saw that {who} trust\n\n{n + 40}\n"
+                 for n, who, start in ((1, "old people", "First words"), (2, "men", "their neighbours in most villages"), (3, "poor women", "nobody"))]
+        lines = papers.text_lines("\f".join(pages))
+        self.assertEqual(lines[:6], ["[page 1]", "First words", "Table 1", "7", "we saw that old people trust", "[page 2]"])
+        tables = "\f".join(f"Table {n}\n{n * 9}.5\nWords\n{n}" for n in (1, 2, 3, 4))
+        self.assertEqual(papers.text_lines(tables)[:5], ["[page 1]", "Table 1", "9.5", "Words", "[page 2]"])
+        (self.folder / "a.txt").write_text("# Title\n" + "\n".join(lines))
+        table = self.folder / "evidence.csv"
+        table.write_text("file,quote\na.txt,old people trust their neighbours in most villages\n"
+                         "a.txt,old people trust their neighbours in all villages\na.txt,we saw that poor women\n")
+        rows = self.rows("quotes", table, code=1)
+        self.assertEqual([(row["verdict"], row["page"], row["line"]) for row in rows], [("found", "1", "6"), ("missing", "", ""), ("found", "3", "16")])
+
+    def test_quotes(self):
+        (self.folder / "a.txt").write_text("Title\nWe find that 28.5% of the peo-\nple trust others (p < 0.05), but\nthe effect was −0.3.\nA range of 5–2 points.\n")
+        cases = {"we find that 28.5% of the people trust": "found", "find that 285% of the people": "missing",
+                 "find that 28.6% of the people": "missing", "but the effect was -0.3": "found",
+                 "but the effect was 0.3": "missing", "we find that [...] the effect was": "found",
+                 "the effect was [...] we find that": "missing", "28.5% of": "too short", "a range of 5-2 points": "found",
+                 "a range of 52 points": "missing"}
+        table = self.folder / "evidence.csv"
+        with table.open("w", newline="") as stream:
+            csv.writer(stream).writerows([("file", "quote"), *(("a.txt", quote) for quote in cases), ("b.txt", "one two three four")])
+        rows = self.rows("quotes", table, code=1)
+        self.assertEqual([row["verdict"] for row in rows], [*cases.values(), "no such file"])
+        self.assertEqual([row["line"] for row in rows][:4], ["2", "", "", "3"])
+        self.assertIn("7 of 11 quotes", self.err)
+
+    def test_numbers_of_a_claim(self):
+        cases = {("28.5% of 1,200 people", "we asked 1200 people and 28.50% agreed"): "found",
+                 ("28 people", "we asked 128 people in all"): "number not in quote: 28",
+                 ("a fall of 0.3 in 2019", "a change of \u22120.3 in the year"): "number not in quote: 0.3 2019",
+                 ("p < 0.05 for COVID-19", "it was significant (p < .05) again"): "found",
+                 ("2 to 5 points", "a range of 2\u20135 points overall"): "found", ("no digits", "we asked 128 people in all"): "found",
+                 ("p = 1e-5", "the value of p was 1e-9"): "number not in quote: 1e-5", ("1.2E3 stars", "we saw 1,200 stars there"): "found"}
+        (self.folder / "a.txt").write_text("\n".join(quote for _, quote in cases))
+        table = self.folder / "evidence.csv"
+        with table.open("w", newline="") as stream:
+            csv.writer(stream).writerows([("file", "claim", "quote"), *(("a.txt", *case) for case in cases)])
+        self.assertEqual([row["verdict"] for row in self.rows("quotes", table, code=1)], list(cases.values()))
+        self.assertIn("3 of 8 quotes", self.err)
+
+    # check
+
+    def verdicts(self, *argv, code=1):
+        return {row["input"]: row for row in self.rows("check", *argv, code=code)}
+
+    def test_references(self):
+        bib = self.folder / "refs.bib"
+        bib.write_text("""@comment{x, y}
+@article{good, title = {Trust and {Reciprocity} in Small Societies}, author = "B{\\"e}rg, Joyce and Li, Bo", year = 2019, doi = {https://doi.org/10.1000/GOOD}}
+@article{wrong, title={Fish}, author={Smith, J}, year={2001}, doi={10.1000/good}}
+@article{pulled, title={Trust and reciprocity in small societies}, doi={10.1000/pulled}}
+@article{data, title={A data set about trust in 40 countries}, doi={10.5000/data}}
+@article{draft, title={Trust and reciprocity in small societies}, doi={10.1000/draft}}
+@article{fake, title={Penguins and quantum trust in the middle ages}, doi={10.9000/none}}
+@article{found, title={Trust and reciprocity in small societies}, year={2019}}
+""")
+        rows = self.verdicts(bib)
+        self.assertEqual({name: row["verdict"] for name, row in rows.items()}, {
+            "good": "ok", "wrong": "differs", "pulled": "ok", "data": "ok", "draft": "ok", "fake": "not found", "found": "ok"})
+        self.assertEqual(rows["wrong"]["differs"], "title, year, first author")
+        self.assertEqual(rows["pulled"]["notices"], "retraction 2020-02-06 10.1000/notice")
+        self.assertEqual(rows["draft"]["published_version"], "10.1000/pulled")
+        self.assertIn("published version: retraction", rows["draft"]["notices"])
+        self.assertEqual(rows["found"]["doi"], "10.1000/good")
+        self.assertIn("look at 4 of 7: wrong | pulled | draft | fake", self.err)
+
+    def test_a_title_is_looked_up_without_a_question_to_crossref(self):
+        self.server.lines = [crossref("10.1000/x", "Another paper about the money of the world")]
+        line = f"Berg J, Li B. {TITLE}. Journal. 2019;5:1-2."
+        self.server.titled = [places(TITLE, ("10.1000/pulled", "journal"))]
+        row, = self.rows("check", line, code=1)
+        self.assertEqual((row["verdict"], row["notices"]), ("ok", "retraction 2020-02-06 10.1000/notice"))  # the registry was read
+        self.assertFalse([one for one in self.asked("crossref") if "query.bibliographic" in one])
+        for doubtful, code in ((places(TITLE, ("10.1000/good", "journal"), year=2001), 0),  # the registry has the year of the line
+                               (places(TITLE, ("10.1000/good", "journal"), by=()), 1)):
+            self.server.titled, self.server.seen = [doubtful], []
+            self.rows("check", line, "--fresh", code=code)
+            self.assertTrue([one for one in self.asked("crossref") if "query.bibliographic" in one])
+
+    def test_numbers_of_openalex_and_pubmed_become_dois_in_one_request(self):
+        self.server.network = [cites(1, "good"), {**cites(2, "pulled"), "ids": {"pmid": "https://pubmed.ncbi.nlm.nih.gov/22"}}]
+        rows = self.rows("check", "W1", "pmid:22", code=1)
+        self.assertEqual([(row["verdict"], row["doi"]) for row in rows], [("ok", "10.1000/good"), ("ok", "10.1000/pulled")])
+        self.assertEqual(self.asked("europepmc"), [])
+        self.assertFalse([path for path, *_ in self.server.seen if path in ("/openalex/works/W1", "/openalex/works/pmid:22")])
+
+    def test_a_notice_is_not_a_retracted_paper(self):
+        self.assertEqual(self.verdicts("10.1000/notice")["10.1000/notice"]["notices"], "IS A NOTICE: retraction of 10.1000/pulled")
+
+    def test_second_retraction_mark(self):
+        self.server.works["10.1000/good"] = work(1, TITLE, "10.1000/good", is_retracted=True)
+        self.assertIn("OpenAlex", self.verdicts("10.1000/good")["10.1000/good"]["notices"])
+
+    def test_a_paper_without_a_doi_is_found_by_its_pmid(self):
+        self.server.epmc = [{"pmid": "7", "title": TITLE, "pubYear": "1990", "pubTypeList": {"pubType": ["Retracted Publication"]}}]
+        row = self.verdicts("pmid:7")["pmid:7"]
+        self.assertEqual((row["verdict"], row["title"], row["year"]), ("ok", TITLE, "1990"))
+        self.assertIn("retracted", row["notices"])
+
+    def test_titles_compare_without_spelling_variants(self):
+        self.assertTrue(papers.key("Trust &amp; <i>Réciprocité</i>") == papers.key("trust and reciprocite"))
+
+    def test_plain_reference_lines(self):
+        text = self.folder / "list.txt"
+        text.write_text(f"Berg J, Li B. {TITLE}. Journal. 2019;5:1-2.\n\nBerg J. {TITLE}. Journal 2011.\n"
+                        f"Berg J. 2019a. {TITLE}. Journal.\nBerg J. 2011b. {TITLE}. Journal.\n")
+        rows = self.rows("check", text, code=1)
+        self.assertEqual([(row["verdict"], row["differs"]) for row in rows], [("ok", ""), ("differs", "year")] * 2)
+
+    def test_a_forged_part_of_the_title(self):
+        full = "Trust in small groups: evidence from forty villages"
+        for line, verdict in {full: "ok", "Trust in small groups": "ok", "Trust in small group: evidence from forty village": "ok",
+                              "Trust in small groups: a theory of penguins": "differs", "Trust in Small Groups \u2013 a theory of penguins": "differs",
+                              "Penguins and quantum trust": "differs"}.items():
+            with self.subTest(line), mock.patch.dict(REGISTRY, {"10.1000/sub": crossref("10.1000/sub", full)}):
+                row, = self.rows("check", f"Berg J. {line}. Journal of Trust. 2019;5:1-2. doi:10.1000/sub", code=int(verdict != "ok"))
+                self.assertEqual((row["verdict"], row["differs"]), (verdict, "title" if verdict != "ok" else ""))
+
+    def test_the_volume_is_not_the_paper(self):
+        volume, fake = "Proceedings of the Forty Villages Conference", "Berg J. Penguins and quantum trust in the middle ages."
+        book = crossref("10.1000/book", "A Handbook of Trust in Small Groups", type="edited-book", author=[])
+        proceedings = crossref("10.1000/volume", volume, type="proceedings", author=[])
+        short = crossref("10.1000/short", "We trust: evidence from forty villages")
+        for line, record, verdict in ((f"{fake} {volume}. 2019.", proceedings, "not found"),
+                                      (f"{fake} In: Li B, editor. A Handbook of Trust in Small Groups. 2019.", book, "not found"),
+                                      ("Li B, editor. A Handbook of Trust in Small Groups. 2019.", book, "ok"),
+                                      ("Berg J. We trust: evidence from forty villages. 2019.", short, "ok"),
+                                      ("Berg J. In God we trust. Penguins in the middle ages. 2019.", short, "not found")):
+            with self.subTest(line):
+                self.server.lines = [record]
+                row, = self.rows("check", line, "--fresh", code=int(verdict != "ok"))
+                self.assertEqual(row["verdict"], verdict)
+        self.server.lines = [proceedings]
+        self.server.broken = {"/openalex/works": 503}
+        row, = self.rows("check", f"{fake} {volume}. 2019.", "--fresh", code=1)
+        self.assertEqual(row["verdict"], "unknown")
+        self.assertIn("Crossref does not have it", row["notices"])
+
+    def test_one_request_for_all_dois(self):
+        dois = ["10.1000/good", "10.1000/pulled", "10.1000/notice", "10.5000/data"]
+        with mock.patch.object(papers, "SINGLE", 3):
+            rows = self.rows("check", *dois, code=1)
+        paths = [path for path, params, _ in self.server.seen if path.startswith("/crossref") and "query.title" not in params]
+        self.assertEqual(paths, ["/crossref", "/crossref/10.5000/data"])
+        self.server.broken = {"/crossref": [503] * 9}
+        with mock.patch.object(papers, "SINGLE", 3), mock.patch.object(papers, "registered", side_effect=papers.registered) as alone:
+            again = self.rows("check", *dois, "--fresh", code=1)
+        self.assertEqual(again, rows)
+        self.assertGreaterEqual(alone.call_count, 4)
+
+    def test_a_silent_index_never_means_not_found(self):
+        for broken in ("/crossref", "/openalex/works"):
+            with self.subTest(broken):
+                self.server.broken = {broken: 503}
+                row, = self.rows("check", "Nobody A. Penguins and quantum trust in the middle ages. 2021.", "--fresh", code=1)
+                self.assertEqual(row["verdict"], "unknown")
+
+    # cite
+
+    def test_citations(self):
+        code, out = self.run_cli("cite", "10.1000/good", "10.1000/pulled")
+        self.assertEqual(code, 0, self.err)
+        self.assertEqual(re.findall(r"@article\{(\w+),", out), ["berg2019trust", "berg2019trustb"])
+        self.assertIn("  author={Berg, Joyce},\n  title={Trust and reciprocity in small societies},\n", out)
+        record, = json.loads(self.run_cli("cite", "10.1000/good", "--style", "csl")[1])
+        self.assertEqual((record["id"], "reference" in record), ("10.1000/good", False))
+        self.assertEqual(self.run_cli("cite", "10.1000/good", "--style", "apa")[1],
+                         "Berg, J. (2019). Trust & more. PeerJ, 6. https://doi.org/10.1000/good\n")
+        self.assertEqual(self.run_cli("cite", "10.9000/none", "10.1000/good")[0], 1)
+        self.assertIn("no citation for: 10.9000/none", self.err)
+
+    def test_a_citation_is_written_from_the_registry_record(self):
+        full = crossref("10.1000/full", "Trust &amp; <i>R&amp;D</i>", subtitle=["100% more"], volume="5", issue="2", page="1-12", publisher="A & B", URL="https://doi.org/10.1000/full",
+                        ISSN=["1234-5678", "8"], **{"container-title": ["Journal"]})
+        full["author"] += [{"name": "The World Bank"}, {"family": "King", "given": "Al", "suffix": "Jr."}]
+        with mock.patch.dict(REGISTRY, {"10.1000/full": full}):
+            text = self.run_cli("cite", "10.1000/full")[1]
+            for part in ("@article{berg2019trust,", "author={Berg, Joyce and {The World Bank} and King, Jr., Al}", r"title={Trust \& R\&D: 100\% more}", "journal={Journal}",
+                         "volume={5}", "number={2}", "pages={1--12}", "year={2019}", r"publisher={A \& B}", "doi={10.1000/full}"):
+                self.assertIn(part, text)
+            text = self.run_cli("cite", "10.1000/full", "--style", "ris")[1]
+            for part in ("TY  - JOUR\nAU  - Berg, Joyce\nAU  - The World Bank\nAU  - King, Al, Jr.\nTI  - Trust & R&D: 100% more\nT2  - Journal\n", "SP  - 1\nEP  - 12\n", "ER  - "):
+                self.assertIn(part, text)
+            record, = json.loads(self.run_cli("cite", "10.1000/full", "--style", "csl")[1])
+        self.assertEqual((record["type"], record["title"], record["ISSN"]), ("article-journal", "Trust & R&D: 100% more", "1234-5678"))
+        self.assertEqual(self.asked("doi"), [])
+
+    def test_a_paper_without_a_doi_is_cited_from_openalex(self):
+        self.server.works["W5"] = {**work(5, "The limits of trust", "x", type="report"), "doi": None, "biblio": {"first_page": "3", "last_page": "9"},
+                                   "primary_location": {"landing_page_url": "https://example.org/p", "source": {"display_name": "A series"}}}
+        code, out = self.run_cli("cite", "W5")
+        self.assertEqual(code, 0, self.err)
+        for part in ("@techreport{berg2019limits,", "author={Berg, Joyce}", "title={The limits of trust}", "howpublished={A series}", "url={https://example.org/p}", "pages={3--9}"):
+            self.assertIn(part, out)
+        self.assertIn("WARNING: W5 has no DOI", self.err)
+        self.assertEqual(self.run_cli("cite", "W5", "--style", "apa")[0], 1)
+        self.assertIn("no citation for: W5", self.err)
+
+    def test_identifiers(self):
+        cases = {"https://doi.org/10.1016/S0140-6736(97)11096-0.": {"doi": "10.1016/s0140-6736(97)11096-0"},
+                 "(doi:10.1234/abc)": {"doi": "10.1234/abc"}, "PMID: 123": {"pmid": "123"},
+                 "https://pubmed.ncbi.nlm.nih.gov/123/": {"pmid": "123"},
+                 "https://pmc.ncbi.nlm.nih.gov/articles/PMC55/": {"pmcid": "PMC55"},
+                 "arXiv:1706.03762v5": {"arxiv": "1706.03762", "doi": "10.48550/arxiv.1706.03762"},
+                 "10.48550/arXiv.1706.03762": {"arxiv": "1706.03762", "doi": "10.48550/arxiv.1706.03762"},
+                 "https://www.biorxiv.org/content/10.1101/339747v2.full.pdf": {"doi": "10.1101/339747"},
+                 "https://doi.org/10.1000/abc?utm_source=ref": {"doi": "10.1000/abc"},
+                 "https://journal.example/view?doi=10.1000/abc&page=2": {"doi": "10.1000/abc"},
+                 "w12": {"openalex": "W12"}, "2019": {}, "nonsense": {}}
+        for raw, wanted in cases.items():
+            with self.subTest(raw):
+                self.assertEqual(papers.identify(raw), wanted)
+
+    def test_waits_only_for_the_hosts_that_ask(self):
+        run = openalex.Run(True)
+        with mock.patch.object(papers.time, "sleep") as sleep, mock.patch.object(papers, "next_turn", {}):
+            for service in ("arxiv", "arxiv"):
+                papers.fetch(run, service)
+            self.assertGreater(max(call.args[0] for call in sleep.call_args_list), 2)
+            sleep.reset_mock()
+            with mock.patch.dict(papers.GAPS, {self.base.partition("//")[2]: 9}):  # a gap can belong to the host of a link
+                for _ in range(2):
+                    papers.fetch(run, self.base + "/files/paper.pdf")
+            self.assertGreater(max(call.args[0] for call in sleep.call_args_list), 8)
+
+    def test_commands_that_run_together_share_the_limit(self):
+        code = ("import sys, time; sys.path.insert(0, sys.argv[1]); import openalex, papers\n"
+                "papers.GAPS['s2'] = 0.3; papers.URLS['s2'] = sys.argv[2]\n"
+                "for _ in range(2): papers.fetch(openalex.Run(True), 's2')")
+        runs = [subprocess.Popen([sys.executable, "-c", code, str(SKILL / "scripts"), self.base + "/s2"]) for _ in range(3)]
+        self.assertEqual([run.wait(30) for run in runs], [0, 0, 0])
+        times = self.server.times
+        self.assertEqual(len(times), 6)
+        self.assertGreater(times[-1] - times[0], 1.2)  # five gaps of 0.3, less the time on the way
+
+    def test_a_clock_set_back_does_not_stop_the_script(self):
+        papers.turn("host", 5)
+        with mock.patch.object(papers.time, "time", return_value=papers.time.time() - 3600):
+            self.assertEqual(papers.turn("host", 5), 0)
+            self.assertAlmostEqual(papers.turn("host", 5), 5)
+
+    def test_keeps_the_limit_in_one_run_without_a_cache_folder(self):
+        (self.folder / "academic-research").write_text("a file, not a folder")
+        with mock.patch.object(papers, "next_turn", {}):
+            self.assertEqual(papers.turn("host", 5), 0)
+            self.assertGreater(papers.turn("host", 5), 4)
+
+    def test_crossref_gets_one_request_at_a_time(self):
+        most, now, lock = {}, [0], threading.Lock()
+
+        def slow(request, timeout):
+            with lock:
+                now[0] += 1
+                most[service] = max(most.get(service, 0), now[0])
+            threading.Event().wait(0.03)
+            with lock:
+                now[0] -= 1
+            return io.BytesIO(b"{}")
+
+        with mock.patch.object(papers.opener, "open", slow):
+            for service in ("crossref", "openaire"):
+                threads = [threading.Thread(target=papers.fetch, args=(openalex.Run(True), "doi" if service == "crossref" and n % 2 else service, f"/{n}"))
+                           for n in range(4)]  # doi.org passes the question to Crossref
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join()
+        self.assertEqual(most["crossref"], 1)
+        self.assertGreater(most["openaire"], 1)
+
+    # what became of a paper: its article, its replications, its data
+
+    def check(self, *ids, code=0):
+        return self.rows("check", *ids, code=code)
+
+    def test_article_of_a_working_paper(self):
+        article = crossref("10.1000/article")
+        wrong = [crossref("10.2139/ssrn.1"), crossref("10.1000/old", issued={"date-parts": [[2016]]}), crossref("10.1000/x", type="report"),
+                 crossref("10.1000/other", author=[{"family": "Li"}]), crossref("10.1000/long", TITLE + " of apes"),
+                 crossref("10.1000/more", TITLE + ": evidence", author=[{"family": "Berg"}, {"family": "Li"}])]
+        self.server.broken = {"/openalex/works": 400}  # then Crossref is asked
+        self.server.namesakes = wrong
+        self.assertEqual(self.check("10.3386/w1")[0]["published_version"], "")
+        for one in (article, crossref("10.1000/article", TITLE + ": evidence from apes")):
+            self.server.namesakes = [*wrong, one]
+            row, = self.check("10.3386/w1", "--fresh")
+            self.assertEqual(row["published_version"], "10.1000/article")
+        self.assertIn("1 with an article", self.err)
+
+    def test_article_and_working_paper_from_openalex(self):
+        twin = places(TITLE, ("10.2139/ssrn.1", "repository"), ("10.1000/pulled", "journal"), ("10.1000/pulled", "repository"))
+        self.server.titled = [places(TITLE, ("10.1000/data", "repository"), kind="dataset"), places(TITLE, ("10.1000/old", "journal"), year=2016),
+                              places(TITLE, ("10.1000/other", "journal"), by=("Bo Li",)), places(TITLE, ("10.3386/w1", "repository")), twin]
+        row, = self.check("10.3386/w1", code=1)
+        self.assertEqual(row["published_version"], "10.1000/pulled")
+        self.assertIn("published version: retraction", row["notices"])
+        self.server.works["10.1000/good"] = work(1, TITLE, "10.1000/good")
+        self.server.titled = self.server.titled[3:]
+        row, = self.rows("read", "10.1000/good", "--folder", self.folder / "p")
+        self.assertEqual(row["note"], "an earlier version, often free: https://doi.org/10.3386/w1")
+        self.assertFalse([one for one in self.asked("crossref") if "query.title" in one])
+
+    def test_an_article_has_no_article(self):
+        self.check("10.1000/good")
+        self.assertFalse([one for one in self.asked("crossref") if "query.title" in one])
+
+    def test_replications(self):
+        with mock.patch.object(papers, "PREFIXES", 1):
+            row, other = self.check("10.1000/good", "10.3386/w1")
+        self.assertEqual(row["replications"], "replication 2015: failed, 10.1000/again; reproduction: robust, https://osf.io/x")
+        self.assertEqual((row["verdict"], other["replications"]), ("ok", ""))
+        self.assertEqual([len(one) for one in self.server.prefixes], [1, 1])
+        self.assertTrue(all(re.fullmatch("[0-9a-f]{3}", one[0]) for one in self.server.prefixes))
+        self.assertIn("1 replicated", self.err)
+
+    def test_data_of_a_paper(self):
+        people = [{"surname": "Berg"}]
+        package = {"mainTitle": f"Replication Data for: {TITLE}", "authors": people, "pids": [{"scheme": "doi", "value": "10.7910/DVN/X"}]}
+        self.server.packages = [{**package, "authors": [{"surname": "Li"}]}, {**package, "authors": None}, {**package, "mainTitle": "Trust and apes"}]
+        self.assertEqual(self.check("10.1000/good")[0]["data"], "")
+        self.server.packages += [{**package, "pids": [{"scheme": "doi", "value": "10.7910/DVN/X/FILE"}]}, package]
+        self.assertEqual(self.check("10.1000/good", "--fresh")[0]["data"], "10.7910/dvn/x")
+        self.server.packages[-2:] = [{**package, "pids": None, "instances": [{"urls": ["https://osf.io/y"]}]}]
+        self.assertEqual(self.check("10.1000/good", "--fresh")[0]["data"], "https://osf.io/y")
+        self.assertIn("1 with data or code", self.err)
+        self.server.packages = [{**package, "pids": [{"scheme": "doi", "value": "10.1000/GOOD"}]}]
+        self.assertEqual(self.check("10.1000/good", "--fresh")[0]["data"], "")  # a cited data set is not its own data
+
+    def test_no_answer_about_replications_and_data_is_a_warning(self):
+        self.server.broken = {"/flora": 400, "/openaire": 400}
+        row, = self.check("10.1000/good")
+        self.assertEqual((row["verdict"], row["replications"], row["data"]), ("ok", "", ""))
+        self.assertIn("replications not checked", self.err)
+        self.assertIn("data and code not checked", self.err)
+
+    def test_a_changed_answer_about_replications_is_a_warning(self):
+        with mock.patch.object(Sources, "on_flora", lambda self, rest, params: self.reply({"message": "moved"})):
+            self.check("10.1000/good")
+        self.assertIn("replications not checked", self.err)
+
+    def test_working_paper_of_an_article_without_text(self):
+        self.server.works["10.1000/good"] = work(1, TITLE, "10.1000/good")
+        self.server.namesakes = [crossref("10.1000/twin"), crossref("10.2139/ssrn.1", issued={"date-parts": [[2021]]})]
+        with mock.patch.object(papers, "titled", side_effect=papers.Fail("no budget")):  # then Crossref is asked
+            row, = self.rows("read", "10.1000/good", "--folder", self.folder / "p")
+        self.assertEqual((row["status"], row["note"]), ("nothing", "an earlier version, often free: https://doi.org/10.2139/ssrn.1"))
+        self.assertFalse([path for path, *_ in self.server.seen if "ssrn" in path])
+
+    def test_no_question_about_a_paper_with_text(self):
+        self.server.works["10.1000/good"] = work(1, TITLE, "10.1000/good", ids={"pmcid": "PMC5"})
+        self.rows("read", "10.1000/good", "--folder", self.folder / "p")
+        self.assertFalse([one for one in self.asked("crossref") if "query.title" in one])
+
+
+class SkillTest(unittest.TestCase):
+    """The texts of the skill, which strangers install."""
+
+    texts = {file.relative_to(SKILL): file.read_text(encoding="utf-8") for file in SKILL.rglob("*")
+             if file.suffix in (".md", ".py") or file.name == "LICENSE"}
+
+    def commands(self):
+        for name, text in self.texts.items():
+            for block in re.findall(r"```bash\n(.*?)```", text, re.S):
+                for line in block.replace("\\\n", " ").splitlines():
+                    if line.startswith("papers "):
+                        yield name, shlex.split(line.partition(" < ")[0], comments=True)[1:]
+
+    def test_documented_commands_parse(self):
+        commands = list(self.commands())
+        self.assertGreater(len(commands), 8)
+        for name, argv in commands:
+            with self.subTest(argv, file=name):
+                papers.arguments(argv)
+
+    def test_links_resolve(self):
+        for name, text in self.texts.items():
+            for link in re.findall(r"\]\((?!https?://)([^)#]+)\)", text) if name.suffix == ".md" else ():
+                if not re.fullmatch(r"(?:[IWASTFP]\d+|ID)", link):  # OQL writes entities as links
+                    self.assertTrue((SKILL / name.parent / link).exists(), f"{name}: {link}")
+
+    def test_nothing_personal(self):
+        for name, text in self.texts.items():
+            self.assertIsNone(re.search(r"/(?:home|Users)/\w+|sci-?hub\.", text), name)
+
+    def test_size(self):
+        self.assertLess(len(self.texts[Path("SKILL.md")].encode()), 9_500)
+
+
+@unittest.skipUnless(os.environ.get("PAPERS_LIVE"), "set PAPERS_LIVE=1")
+class LiveTest(unittest.TestCase):
+    def test_every_source_answers(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for argv in ([["search", '"social skills" AND school', "--limit", "2", "--sources", name] for name in papers.SOURCES
+                          if name not in ("openalex", "nep") and (name not in papers.KEYS or papers.secret(name))]
+                         + [["search", "--sources", "nep", "--own", "nep=exp"]]
+                         + [["read", "PMC5815332", "arXiv:1706.03762", "10.1101/339747", "--folder", folder],
+                            ["network", "10.7717/peerj.4375", "10.1371/journal.pone.0011273", "--show", "citing", "--since", "2024", "--limit", "5"],
+                            ["path", "10.7717/peerj.4375", "10.1371/journal.pone.0011273"],
+                            ["cite", "10.7717/peerj.4375"], ["check", "10.7717/peerj.4375"]]):
+                out, err = io.StringIO(), io.StringIO()
+                with self.subTest(argv), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    self.assertEqual(papers.main([*argv, "--fresh"]), 0, err.getvalue())
+                    self.assertGreater(len(out.getvalue()), 100)
+                    self.assertNotIn("NOT SEARCHED", err.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

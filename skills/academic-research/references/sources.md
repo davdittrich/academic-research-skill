@@ -1,0 +1,134 @@
+# Sources: which, and how to ask
+
+`papers` stands for `python3 <skill directory>/scripts/papers.py`. Facts here were checked on 2026-12-29. The tests behind them are in [measurements.md](measurements.md); no step of a review needs that file.
+
+## Choose by field
+
+| Field | `--sources` | Why |
+|---|---|---|
+| Any | `openalex,openaire,s2,pubmed` (default) | OpenAlex, OpenAIRE and Semantic Scholar cover all fields. PubMed adds papers also outside medicine |
+| Medicine, health, biology | `openalex,openaire,s2,pubmed,europepmc` | Europe PMC adds preprints (bioRxiv, medRxiv, Research Square and others) |
+| Psychology | `openalex,openaire,s2,pubmed,europepmc` | Add `eric` for schools and learning |
+| Education | `openalex,openaire,s2,eric` | ERIC holds reports and theses that have no DOI |
+| Economics, econometrics, business | `openalex,openaire,s2,crossref,econbiz,core` | EconBiz holds working papers and books, and has subject terms. CORE holds papers from repositories, also MPRA. For the newest working papers add [NEP](#economics-the-services-of-repec) |
+| Physics, astronomy | `openalex,openaire,s2,inspire,arxiv` | INSPIRE knows this literature and its citations |
+| Machine learning, computer science, statistics | `openalex,openaire,s2,arxiv,crossref` | arXiv has the preprint and often its full text |
+| Sociology, political science | `openalex,openaire,s2,crossref,pubmed` | One query finds few papers here: use more queries and follow citations |
+| Any, for a wider net | add `crossref` and `core` | Crossref has nearly every DOI, also chapters. CORE searches full texts of repositories too, so it finds more and less exact rows |
+| Humanities, law | `openalex,openaire,s2,pubmed,crossref` | Crossref has chapters of books. Many books are missing everywhere: ask for the library catalogue too |
+
+**Read deep, then rank.** The first 100 rows hold a third of what 1,000 rows hold, in one request too: use `--limit 1000`. `papers rank` makes the long list readable.
+
+**Different queries beat more sources.** One query finds only a part of a literature, whatever the source.
+
+## Write the query in the language of a source
+
+`papers search` translates one query for every source. `--own SOURCE=QUERY` sends your own text unchanged, for what the translation cannot say.
+
+```bash
+# MeSH terms
+papers search --sources pubmed --own 'pubmed="Asthma"[mh] AND epinephrine[tiab] AND randomized controlled trial[pt]'
+# Preprints only
+papers search --sources europepmc --own 'europepmc=SRC:PPR AND TITLE_ABS:"trust game"'
+# One arXiv class
+papers search --sources arxiv --own 'arxiv=cat:stat.ME AND abs:"publication bias"'
+# Subject term of the EconBiz thesaurus
+papers search --sources econbiz --own 'econbiz=subject:"Experimental economics" AND culture'
+```
+
+- The translation looks in title and abstract. In OpenAlex it looks in keywords too, and in arXiv in all fields.
+- AND beside OR needs brackets: `(a OR b) AND c`. Without them the sources read a query differently, so the script refuses it.
+- OpenAIRE takes four operators (AND, OR, NOT) in a query. The script divides a longer one into parts that together find the same, and joins the rows. More than five parts joined with AND cannot be divided.
+- PubMed reports phrases that it does not know; the script passes this on as `pubmed ignored`. The rest of the query still ran, so the result is broader or narrower than you meant. Change the phrase.
+- OpenAlex finds word forms by itself (`trust` finds `trusting`). PubMed, Europe PMC and ERIC do not: write the forms with OR.
+- Crossref has no AND, OR and NOT. It ranks by the words of the query, so the hits it reports are in the millions and only the first rows count. A part after NOT is left out.
+- OpenAIRE, Europe PMC, INSPIRE and Semantic Scholar rows come in order of citations, so new papers come late. Use `--since` for them.
+- Semantic Scholar has its own signs (`+`, `|`, `-`); the script writes them. In CORE do not write a phrase after a field name: `title:"trust game"` also finds each single word.
+
+## Around known papers: `network`, `path`, `map`
+
+`papers network` and `papers path` ask [Inciteful](https://incitefulmed.com/academic/mcp), a free server for the citation graph of OpenAlex. It needs no key and does not use up the OpenAlex budget. An answer takes seconds, with two requests; missing abstracts come from Europe PMC. The first use of much cited seeds can take a minute or more.
+
+| `--show` | What it ranks | Use |
+|---|---|---|
+| `similar` | Works linked with the seeds by shared references and shared citations | A quick look, in seconds. `papers similar` finds more, in up to two minutes |
+| `citing` | Works that cite the seeds: first those that cite most of them, seeds with few citations count more | Later work; with `--since` the new work |
+| `cited` | The references of the seeds, by all their citations | Earlier work |
+| `important` | PageRank in the network two steps around the seeds: works cited by much cited works | What the field rests on. Old papers lead, some from beside the topic |
+| `recent` | The same, only the last three years | |
+| `reviews` | Works that cite many papers of this network | Reviews, but also theses and books |
+| `authors`, `journals`, `institutions` | The sum of PageRank over their works | The column `papers` shows who writes much on it. The `id` works in `oa list works --filter author.id:A…` |
+
+Take 3 to 20 seeds from one topic: seeds from two topics give a network of both. A seed with more than 10,000 citations is not followed to the works that cite it; a warning says so. `--title` looks in titles only. At most 100 rows. New papers without a Crossref DOI are missing. If the service does not answer, use `papers similar` or `oa snowball`.
+
+`papers map` takes the reference lists of all papers from OpenAlex, or from Semantic Scholar and Crossref when OpenAlex refuses. It names the 20 works that most of them cite and that are not among them: about one in six fits, so judge them. Papers without any line are off the topic, new, or without a reference list; the script tells these apart.
+
+Two more notes concern trust. `retracted, but cited by` names withdrawn works that your papers cite, as in one review out of four. A paper can cite one to criticise it, so read the place. `joined by shared authors` names groups of 3 or more papers in which each shares an author with another. Such papers can use the same data and the same assumptions: count them as one voice when you count votes, and say so. Links alone do not show whether a citation agrees, or whether a claim is true.
+
+## Economics: the services of RePEc
+
+RePEc collects working papers and articles in economics. It asks programs not to read its web pages in bulk, so the script uses only what is made for programs.
+
+| Service | Use |
+|---|---|
+| NEP, new papers sorted by field | `papers search --sources nep --own nep=exp,lab` gives all papers in the current issue of each report, with abstract and address. It has no search: screen the rows. Codes: `exp` experiments, `lab` labour, `cbe` behavioural economics, `ecm` econometrics; the others are on <https://nep.repec.org> |
+| Older RePEc papers | `econbiz` holds them up to 2015. For later ones use `openalex` and `core` |
+| Biblio, lists of papers chosen by editors | Open the page of a topic from <https://biblio.repec.org/alltopics.html>. The papers there can serve as test papers in step 1 of a review. 218 topics, some of them old |
+| IDEAS, the page of one paper | Shows other versions of the paper: use it to see whether a working paper became an article |
+
+NEP matters for new work: a third of its papers are in neither EconBiz nor Crossref. Its address leads to the file, so `papers read` can read most of them.
+
+Not used: the search of MPRA and of EconPapers (`robots.txt` closes both to programs; MPRA also closes its whole site to Claude), CitEc (asks for contact first; OpenAlex has citations too), the RePEc API (needs a personal code). EDIRC, LogEc, CollEc, Genealogy and EconAcademics describe people, institutions and downloads, not papers.
+
+## What `papers read` writes
+
+- Headings are marked with `##`, parts of a section with `###`. PMC and web pages name their headings. In a PDF or a text from CORE the script looks for the usual names and for numbers that run 1, 2, 3. The list can lack a section: search the file when methods or results are not in it.
+- `[page 7]` stands where page 7 of the PDF starts. Headers, footers and page numbers that repeat are left out, so a sentence that runs over the page stays whole. `papers quotes` gives the page of each quote. It counts the pages of the file: the printed number can differ.
+
+## What `papers check` catches
+
+- A title may differ from the registry in up to a tenth of its letters. So one changed word in a long title can pass: compare the `title` column with your line where it matters.
+- `ok` says that the paper exists as cited. It does not say that the paper supports your statement: that is what `papers quotes` and step 9 are for.
+- 50 DOIs take about 30 seconds. A reference without a DOI takes a second when OpenAlex has its title, else up to 10.
+
+## What became of a paper
+
+`papers check` adds three columns to each reference. None of them changes the verdict.
+
+| Column | Where it comes from |
+|---|---|
+| `published_version` | The registries link few working papers to their article. For the rest (NBER, SSRN, OSF, arXiv, reports) the script looks in OpenAlex for an article with the same title and first author. An article with a new title is not found |
+| `replications` | [FLoRA](https://forrt.org), the FORRT Library of Reproduction and Replication Attempts (CC BY 4.0): kind, year, result and DOI of each known study. It covers mostly psychology and economics, 2,792 papers. Only the first three characters of a hash of each DOI are sent |
+| `data` | The public data set or program in OpenAIRE that carries the title of the paper and shares an author |
+
+- An empty column proves nothing: the paper can still have an article, a replication or data.
+- The result in FLoRA is a short label. Read the replication before you write that a finding failed.
+- Cite the article, not the working paper, only after you have read the article: the results can differ.
+- For an article without an open copy, `papers read` puts the address of a working paper with the same title and first author into `note`. The script does not fetch it: the user opens it.
+
+## Limits
+
+- Semantic Scholar refuses many requests in a row, also with a key and below its limit. The script tries for about a minute. After a failure repeat the command: the answers it already has are saved.
+- Crossref answers one request at a time, and a search takes it 5 to 10 seconds. The script asks OpenAlex for titles first ($0.001 each). When the OpenAlex budget is used up, `papers check`, `papers read` and `papers map` still work, but slowly.
+- PubMed: 3 requests a second. arXiv: one request in 3 seconds. Crossref and Semantic Scholar: one request a second, for all your programs together. CORE: 10 a minute. Crossref records of single DOIs: four a second. The script waits by itself, also when several commands run at the same time.
+- CORE holds the text of many papers, but `core.ac.uk` lets only people open the files. `papers read` takes the text, and names the address when there is none.
+- Who publishes results that come from Semantic Scholar, OpenAIRE or FLoRA must name them as sources; their licences ask for that. The search log shows which source gave what.
+- OpenAIRE: its answers allow 7,200 requests an hour without a key; its documentation says 60. A query of 1,000 rows takes 10 to 20.
+- OpenAlex: a daily budget, see [openalex.md](openalex.md). When it is used up, the other sources still work.
+- `papers search` reads at most 1,000 rows of each source.
+
+## Left out, and what to do instead
+
+| Source | Reason | Instead |
+|---|---|---|
+| Google Scholar | No interface for programs | The user searches by hand |
+| Scopus, Web of Science, PsycINFO, Embase | Need a subscription | The user runs the query there and exports RIS or BibTeX. `papers search --add export.ris` merges it, with or without a query |
+| SSRN, BASE, dblp search | Refuse programs or need permission | OpenAlex has most of SSRN |
+| HAL, DOAJ, K10plus | Each added under 1% of the references of the second sample | OpenAIRE and Crossref |
+| OpenReview, World Bank | 6 and 0 new references of the 4,695 in the third sample | OpenAIRE and arXiv |
+| Semantic Scholar's search in passages of texts | 10 of 1,431 references, 18 seconds a query | `oa list works --semantic` |
+| OSF Preprints | Its interface searches titles only | OpenAIRE and Crossref |
+| NBER's own lists | `robots.txt` closes them to programs | OpenAIRE and Crossref have NBER papers |
+| Shadow libraries | Not lawful | `LIBRARY_LINK`, interlibrary loan, or an email to the author |
+
+A connector that the user already has (PubMed, OpenAlex, Zotero) is fine for a quick question. Use the script for searches that must be logged, merged or repeated.

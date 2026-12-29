@@ -1,0 +1,15 @@
+{
+  "name": "academic-research-skill",
+  "description": "One plugin: the academic-research skill for scholarly literature.",
+  "owner": {
+    "name": "Dennis Alexis Valin Dittrich",
+    "url": "https://github.com/davdittrich"
+  },
+  "plugins": [
+    {
+      "name": "academic-research",
+      "source": "./",
+      "description": "Find, read, check and cite scholarly papers with open sources, and carry out a literature review step by step. Searches OpenAlex, Semantic Scholar, OpenAIRE, PubMed, Crossref, arXiv, RePEc and more; screens, follows citations, reads open full texts and checks bibliographies."
+    }
+  ]
+}

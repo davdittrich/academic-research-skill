@@ -1,0 +1,26 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "academic-research",
+  "version": "1.0.0",
+  "description": "Find, read, check and cite scholarly papers with open sources, and carry out a literature review step by step. Searches OpenAlex, Semantic Scholar, OpenAIRE, PubMed, Crossref, arXiv, RePEc and more; screens, follows citations, reads open full texts and checks bibliographies.",
+  "author": {
+    "name": "Dennis Alexis Valin Dittrich",
+    "url": "https://github.com/davdittrich"
+  },
+  "homepage": "https://github.com/davdittrich/academic-research-skill",
+  "repository": "https://github.com/davdittrich/academic-research-skill",
+  "license": "MIT",
+  "keywords": [
+    "literature-review",
+    "systematic-review",
+    "academic-research",
+    "citations",
+    "bibliography",
+    "openalex",
+    "semantic-scholar",
+    "pubmed",
+    "arxiv",
+    "crossref",
+    "agent-skills"
+  ]
+}
