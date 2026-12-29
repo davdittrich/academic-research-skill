@@ -1255,6 +1255,13 @@ class SkillTest(unittest.TestCase):
                     if line.startswith("papers "):
                         yield name, shlex.split(line.partition(" < ")[0], comments=True)[1:]
 
+    def test_licence_is_recognised(self):
+        """GitHub skips lines that start with "Copyright"; any other added line makes the licence "Other"."""
+        head = self.texts[Path("LICENSE")].partition("Permission is hereby granted")[0].split("\n")
+        self.assertEqual(head[0], "MIT License")
+        self.assertEqual([line for line in head[1:] if line and not line.startswith("Copyright (c) ")], [])
+        self.assertIn("K-Dense Inc.", "".join(head))
+
     def test_documented_commands_parse(self):
         commands = list(self.commands())
         self.assertGreater(len(commands), 8)
