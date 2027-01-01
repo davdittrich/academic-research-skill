@@ -11,6 +11,7 @@
   papers.py quotes evidence.csv
   papers.py check references.bib
   papers.py cite 10.7717/peerj.4375 --style apa
+  papers.py tidy references.bib --dedupe --sort key --out tidied.bib
 
 No key is needed. Optional environment variables: OPENALEX_API_KEY (free, more searches a day), S2_API_KEY and
 CORE_API_KEY (free, for the sources s2 and core), RESEARCH_EMAIL (sent to Unpaywall only, which asks for one),
@@ -854,18 +855,22 @@ def details(run, rows):
     return lists
 
 
-def text_of(file):
-    """A text file of the user, or stdin for "-": in UTF-8, else in Windows-1252, line by line because one bad letter is no other encoding."""
-    def line(raw):
-        try:
-            return raw.decode("utf-8")
-        except UnicodeDecodeError:
-            return raw.decode("cp1252", "replace")
-
+def source_of(file):
+    """A text file of the user, or stdin for "-". Bytes that are not UTF-8 stay as surrogates, so that the file can be written back."""
     data = sys.stdin.buffer.read() if str(file) == "-" else Path(file).read_bytes()
     if data.startswith((b"%PDF", b"PK\3\4")) or b"\0" in data[:1000]:
         raise Fail(f"{file} is not a plain text file; save or export it as UTF-8 text")
-    return "".join(map(line, (data[3:] if data.startswith(b"\xef\xbb\xbf") else data).splitlines(keepends=True)))
+    return data.decode("utf-8", "surrogateescape")
+
+
+def readable(text):
+    """Windows-1252 for the lines that are not UTF-8: one bad letter is no other encoding."""
+    return "\n".join(line.encode("utf-8", "surrogateescape").decode("cp1252", "replace") if re.search("[\udc80-\udcff]", line) else line
+                     for line in text.split("\n"))
+
+
+def text_of(file):
+    return readable(source_of(file)).lstrip("\ufeff")
 
 
 def table(file, *columns):
@@ -1955,60 +1960,90 @@ TEX_WORDS = r"(?<!\\)\$[^$]*\$|\\\(.*?\\\)|\\(?:em|it|bf|sc|rm|sl|tt|sf|itshape|
 
 
 # The key, and the comma after it, can be missing. A "(" opens an entry only before "key, name =": "@NASA (2019, May 3)" is text.
+NO_ENTRIES = ("string", "comment", "preamble")
 ENTRY = re.compile(r"""@(\w+)\s*(?:\{(?:\s*([^,{}="]*?)\s*(?:,|(?=\n)))?|(\()\s*([^,(){}="]*?)\s*,(?=\s*[\w-]+\s*=))""")
 
 
-def bibtex(text):
-    """[{key, field: value}] of a BibTeX file."""
-    def read(at, end):
+Entry = collections.namedtuple("Entry", "kind key at after start end fields")  # text[at:after] is the key, text[start:end] the entry; end is 0 when it is not closed
+GAP = r"(?:[\s,]|%.*\n)*"  # between two fields
+BRACES = "[{}]"
+
+
+def scan(text):
+    """The entries of a BibTeX file with their places. A field is (name, start, end, value); the value still has its TeX."""
+    def read(at, braces):
         """The value that starts here, and the place after it. Its parts are joined by #."""
         parts = []
         while True:
             if text[at:at + 1] in ("{", '"'):
                 begin, quoted, depth = at, text[at] == '"', 0
-                while at < len(text):
-                    depth += {"{": 1, "}": -1}.get(text[at], 0) if text[at - 1] != "\\" else 0
-                    at += 1
-                    if not depth and (text[at - 1] == '"' and at - 1 > begin if quoted else True):
+                for sign in re.compile(braces + '|"' if quoted else braces).finditer(text, at + quoted):
+                    depth += {"{": 1, "}": -1}.get(sign[0], 0)
+                    at = sign.end()
+                    if not depth and (sign[0] == '"' or not quoted):
                         break
+                else:
+                    at = len(text) + 1  # never closed
                 parts.append(text[begin + 1:at - 1])
             else:
-                bare = re.compile(rf"[^,}}#{end}]*").match(text, at)
-                at = bare.end()
-                parts.append(names.get(bare[0].strip().lower(), bare[0]))
+                plain_value = bare.match(text, at)
+                at = plain_value.end()
+                parts.append(names.get(plain_value[0].strip().lower(), plain_value[0]))
             more = re.compile(r"\s*#\s*").match(text, at)
             if not more:
                 return "".join(parts), at
             at = more.end()
 
-    entries, names = [], {}  # names: those that @string defines
+    names = {}  # those that @string defines
     for start in ENTRY.finditer(text):
-        kind, entry, at = start[1].lower(), {"key": start[2] or start[4] or ""}, start.end()
+        kind, group, close = start[1].lower(), *((4, ")") if start[3] else (2, "}"))
+        bare = re.compile(rf"(?:(?!\n\s*@)[^,}}#{close}])*")  # an entry that is not closed takes nothing from the next
+        fields, end = [], 0
         if kind in ("comment", "preamble"):
-            continue
-        while field := re.compile(r"[\s,]*([\w-]+)\s*=\s*").match(text, at):
-            value, at = read(field.end(), ")" if start[3] else "")
-            if kind == "string":
-                names[field[1].lower()] = value
-                continue
-            if field[1].lower() in ("author", "editor"):
-                value = whole_names(value)
-            value = re.sub(rf"\\({'|'.join(TEX_LETTERS)})(?![a-zA-Z])\s*", lambda m: TEX_LETTERS[m[1]], value)
-            value = re.sub(r"\\(?:[`'^\"~=.]|[uvHcdbrk](?![a-zA-Z]))\s*\{?\\?([a-zA-Z])\}?", r"\1", value)
-            value = re.sub(r"\\([ij])(?![a-zA-Z])\s*", r"\1", value)
-            value = re.sub(TEX_WORDS, lambda m: m[0] if m[0].startswith(("$", "\\(")) else "", value)
-            entry[field[1].lower()] = " ".join(re.sub(r"[{}]|\\(?=[&%$#_])", "", value).split())
-        if kind != "string" and (entry["key"] or len(entry) > 1):
-            entries.append(entry)
-    return entries
+            end = start.end() if start[3] else read(text.index("{", start.start()), BRACES)[1]
+        else:
+            # BibTeX counts \{ as a brace. Where that does not work, a second reading leaves it out; the entry still counts as not closed
+            for braces in (BRACES, r"(?<!\\)[{}]"):
+                at, found = start.end(), []
+                while field := re.compile(GAP + r"([\w.:+-]+)\s*=\s*").match(text, at):
+                    value, at = read(field.end(), braces)
+                    found.append((field[1].lower(), field.end(), at, value))
+                    if kind == "string":
+                        names[field[1].lower()] = value
+                closed = re.compile(GAP + re.escape(close) + r"(?!\s*,\s*[\w.:+-]+\s*=)").match(text, at)
+                fields = found if closed else fields or found
+                if closed:
+                    end = closed.end() if braces == BRACES else 0
+                    break
+        place = start.span(group) if start[group] is not None else (start.end(),) * 2
+        yield Entry(kind, start[group] or "", *place, start.start(), end if end <= len(text) else 0, fields)
 
 
-def whole_names(value):
-    """An `and` in braces belongs to a name, such as {Office on Drugs and Crime}."""
+def bibtex(text):
+    """[{key, field: value}] of a BibTeX file."""
+    return [plain_entry(found.key, ((name, value) for name, _, _, value in found.fields)) for found in scan(text) if found.kind not in NO_ENTRIES and (found.key or found.fields)]
+
+
+def plain_entry(key, fields):
+    """{key, field: value} without TeX."""
+    entry = {"key": key}
+    for name, value in fields:
+        if name in ("author", "editor"):
+            value = replaced(value, r"\s+and\s+", " & ", inside=True)  # a name such as {Office on Drugs and Crime}
+        value = re.sub(rf"\\({'|'.join(TEX_LETTERS)})(?![a-zA-Z])\s*", lambda m: TEX_LETTERS[m[1]], value)
+        value = re.sub(r"\\(?:[`'^\"~=.]|[uvHcdbrk](?![a-zA-Z]))\s*\{?\\?([a-zA-Z])\}?", r"\1", value)
+        value = re.sub(r"\\([ij])(?![a-zA-Z])\s*", r"\1", value)
+        value = re.sub(TEX_WORDS, lambda m: m[0] if m[0].startswith(("$", "\\(")) else "", value)
+        entry[name] = " ".join(re.sub(r"[{}]|\\(?=[&%$#_])", "", value).split())
+    return entry
+
+
+def replaced(text, pattern, new, inside):
+    """`new` for each match of the pattern, only inside or only outside braces. HTML entities stay whole."""
     depth, out = 0, []
-    for part in re.split(r"((?<!\\)[{}]|\s+and\s+)", value):
+    for part in re.split(rf"((?<!\\)[{{}}]|&#?\w+;|{pattern})", text):
         depth += {"{": 1, "}": -1}.get(part, 0)
-        out.append(" & " if depth > 0 and part.strip() == "and" else part)
+        out.append(new if re.fullmatch(pattern, part) and (depth > 0) == inside else part)
     return "".join(out)
 
 
@@ -2739,34 +2774,39 @@ def cite(run, args):
     entries = [{"key": raw, **identify(raw)} for raw in ids]
     add_dois(run, entries)
     registry = registry_of(run, [entry["doi"] for entry in entries if entry.get("doi")], CITED) if args.style in STYLES else {}
-    missing, used, out = [], collections.Counter(), []
+    missing, used, out, written_as = [], set(), [], {}
 
     def one(entry):
-        """A CSL record, or the text in a named style."""
+        """The DOI or other ID, and a CSL record or the text in a named style."""
         try:
             doi = entry.get("doi")
             if args.style not in STYLES:
                 doi = doi or len(entry) > 1 and look_up(run, {kind: value for kind, value in entry.items() if kind != "key"}, []).get("doi")
-                return doi and fetch(run, "doi", "/" + urllib.parse.quote(doi, safe="/"),
-                                     accept=f"text/x-bibliography; style={args.style}").decode("utf-8", "replace").strip()
+                return doi, doi and fetch(run, "doi", "/" + urllib.parse.quote(doi, safe="/"),
+                                          accept=f"text/x-bibliography; style={args.style}").decode("utf-8", "replace").strip()
             if not doi and len(entry) > 1:
                 record = unregistered(run, entry)
                 if not record["DOI"]:
                     run.warn(f"{entry['key']} has no DOI: the entry comes from OpenAlex, compare it with the paper")
-                return lean(record)
-            record = doi and (registry.get(bare_doi(doi)) or registered(run, doi))
-            return record and lean(record)
+            else:
+                record = doi and (registry.get(bare_doi(doi)) or registered(run, doi))
+            return doi or record and record["id"], record and lean(record)
         except Fail as problem:
             hint = f"; the registry may not know the style {args.style}" if problem.code == 406 else ""
             run.warn(f"{entry['key']}: {problem}{hint}")
+        return None, None
 
     with ThreadPoolExecutor(4) as workers:
-        for raw, found in zip(ids, workers.map(one, entries)):
+        for raw, (paper, found) in zip(ids, workers.map(one, entries)):
             if not found or isinstance(found, str) and found.startswith("<!"):
                 missing.append(raw)
                 continue
+            earlier = written_as.setdefault(paper.lower(), raw)
+            if earlier != raw:
+                tell(f"{raw}: same paper as {earlier}, written once")
+                continue
             if args.style == "bibtex":
-                found = tidy(written(found, "bibtex"), used)
+                found = keyed(written(found, "bibtex"), used)
             elif args.style == "ris":
                 found = written(found, "ris")
             elif args.style != "csl":
@@ -2782,19 +2822,306 @@ def cite(run, args):
         raise Fail(f"no citation for: {' '.join(missing)}")
 
 
-def tidy(text, used):
-    """A readable key such as piwowar2018state, no markup, and a safe ampersand."""
+def keyed(text, used):
+    """A new entry with a readable key such as piwowar2018state, no markup, and a safe ampersand."""
     text = html.unescape(re.sub(TAG, "", text))
     text = re.sub(r"(?<!\\) & ", r" \& ", text)
-    entry = (bibtex(re.sub(r"\{[^,]*,", "{x,", text, count=1)) or [{}])[0]
+    name = fresh_key((bibtex(re.sub(r"\{[^,]*,", "{x,", text, count=1)) or [{}])[0], used)
+    return re.sub(r"\{[^,]*,", lambda _: "{" + name + ",", text, count=1)
+
+
+def key_parts(entry):
+    """Family name, year and first word of the title, in letters that every TeX reads."""
     author = re.split(r"\s+and\s+", entry.get("author") or entry.get("editor") or "anon")[0]
     family = author.split(",")[0] if "," in author else author.split()[-1]
     word = next((w for w in re.findall(r"\w+", entry.get("title", "").lower()) if w not in ("a", "an", "the", "on", "of", "in")), "")
-    name = "".join(c for c in key(family) if c.isascii()) + (entry.get("year") or "nd") + "".join(c for c in key(word) if c.isascii())
-    used[name] += 1
-    if used[name] > 1:
-        name += chr(ord("a") + used[name] - 1)
-    return re.sub(r"\{[^,]*,", lambda _: "{" + name + ",", text, count=1)
+    return ["".join(c for c in key(part) if c.isascii()) for part in (family, year_of(entry) or "nd", word)]
+
+
+def year_of(entry):
+    return entry.get("year") or entry.get("date", "")[:4]
+
+
+def fresh_key(entry, used):
+    name = "".join(key_parts(entry))
+    found = next(name + more for more in itertools.chain(["", *"bcdefghijklmnopqrstuvwxyz"], map(str, itertools.count(2))) if name + more not in used)
+    used.add(found)
+    return found
+
+
+# ---------------------------------------------------------------- tidy
+
+WORK = ("author|editor", "title", "publisher", "year|date")
+THESIS = ("author", "title", "school|institution", "year|date")
+PART = ("author", "title", "booktitle", "year|date")
+REQUIRED = {"article": ("author", "title", "journal|journaltitle", "year|date"), "book": WORK, "inbook": WORK, "inproceedings": PART, "conference": PART,
+            "incollection": (*PART, "publisher"), "phdthesis": THESIS, "mastersthesis": THESIS, "thesis": THESIS,
+            "techreport": ("author", "title", "institution", "year|date"), "report": ("author", "title", "institution", "year|date"), "misc": ("title", "year|date")}
+WELCOME = {"article": ("volume", "pages", "doi"), "book": ("isbn",), "inproceedings": ("pages",)}
+PLACES = {"volume", "number", "pages", "chapter", "url", "howpublished", "doi", "eprint"}  # where a paper stands
+LINKS = ("crossref", "xref", "xdata", "related", "entryset")  # fields that hold keys
+LAYOUT = ("author", "editor", "title", "booktitle", "journal", "journaltitle", "year", "date", "month", "volume", "number", "pages", "publisher", "address",
+          "location", "edition", "series", "school", "institution", "organization", "howpublished", "doi", "url", "isbn", "issn", "note", "abstract", "keywords")
+
+
+def whole_range(pages):
+    """1123-30 as 1123--1130. What can be something else stays: 045101-1 and 10500-1 are article numbers, 10-1 is a page of chapter 10."""
+    pages = re.sub(r"^\s*pp?\.\s*", "", pages, flags=re.I)
+    found = re.fullmatch(r"\s*([A-Za-z]*)(\d+)\s*(?:-{1,3}|[\u2013\u2014\udc96\udc97])\s*([A-Za-z]*)(\d+)\s*", pages)
+    if not found or found[1] != found[3]:
+        return pages
+    start, end = found[2], found[4]
+    if 3 <= len(start) <= 5 and 0 < len(start) - len(end) <= 3 and not found[1] and start[0] != "0":
+        end = start[:-len(end)] + end
+    return f"{found[1]}{start}--{found[3]}{end}" if int(end) >= int(start) else pages
+
+
+def joined_names(names):
+    """Names with `and` between them, where ; or & stood. Braces keep {Smith & Co} together."""
+    joined = replaced(names, r"\s*;\s*|\s*,?\s+&\s+", " and ", inside=False)
+    return names if joined == names else re.sub(r"^\s*and\s+|\s+and\s*$", "", re.sub(r"(?:\s+and)+\s+(?=and\s)", " ", joined))
+
+
+REPAIRS = {"pages": whole_range, "author": joined_names, "editor": joined_names,
+           "doi": lambda doi: re.sub(r"^\s*(?:(?:https?://)?(?:dx\.|www\.)?doi\.org/|doi:\s*)+", "", doi, flags=re.I)}
+
+
+class Record:
+    """One entry of the file: its source, and what shall change in it."""
+
+    def __init__(self, text, found):
+        self.text, self.found, self.key = text, found, found.key
+        self.fields = [[name, text[start:end], value] for name, start, end, value in found.fields]  # name, source, value; those of a removed entry follow
+
+    @property
+    def plain(self):
+        return plain_entry(self.key, ((name, readable(value)) for name, _, value in self.fields))
+
+    def change(self, names, repair):
+        """Applies `repair` to values that are one text in braces or quotes, not joined or named ones. Returns how many changed."""
+        changed = 0
+        for field in self.fields:
+            name, raw, value = field
+            if name in names and raw[1:-1] == value and raw[0] in '{"' and (new := repair(value)) != value:
+                field[1:] = raw[0] + new + raw[-1], new
+                changed += 1
+        return changed
+
+    def gaps(self):
+        """What stands between the values, and around them."""
+        edges = [self.found.after, *(place for field in self.found.fields for place in field[1:3]), self.found.end]
+        return [self.text[start:end] for start, end in zip(edges[::2], edges[1::2])]
+
+    def source(self, layout):
+        found, text, gaps = self.found, self.text, self.gaps()
+        if layout and not any("%" in gap for gap in gaps):
+            fields = sorted(self.fields, key=lambda field: LAYOUT.index(field[0]) if field[0] in LAYOUT else len(LAYOUT))
+            width = max((len(field[0]) for field in fields), default=0)
+            return f"@{found.kind}{{{self.key},\n" + ",\n".join(f"  {name:<{width}} = {raw.strip()}" for name, raw, _ in fields) + "\n}"
+        if self.key and not gaps[0].lstrip().startswith(","):
+            gaps[0] = "," + gaps[0]
+        middle = "".join(gap + field[1] for gap, field in zip(gaps, self.fields[:len(found.fields)]))
+        added = "".join(f",\n  {name} = {raw.strip()}" for name, raw, _ in self.fields[len(found.fields):])
+        return text[found.start:found.at] + self.key + middle + added + gaps[-1]
+
+
+def needs(record):
+    """What is wrong with an entry, and what it could also have."""
+    entry, kind = record.plain, record.found.kind
+    has = {name for name, value in entry.items() if value}
+    wrong, more = [], []
+    if not has & {"crossref", "xdata"}:
+        lost = [names.split("|")[0] for names in REQUIRED.get(kind, ()) if not has.intersection(names.split("|"))]
+        wrong += [f"no {', '.join(lost)}"] if lost else []
+        more = [name for name in WELCOME.get(kind, ()) if name not in has]
+    if "year" in has and not re.fullmatch(r"(?:1[5-9]|20)\d\d", entry["year"]):
+        wrong.append(f"year is {entry['year']}")
+    if "doi" in has and not re.fullmatch(r"10\.\d{4,9}/\S+", REPAIRS["doi"](entry["doi"])):
+        wrong.append(f"doi is {entry['doi']}")
+    for name, _, value in record.fields:
+        if name in ("author", "editor"):
+            value = joined_names(value)
+            while value != (value := re.sub(r"\{[^{}]*\}", "", value)):
+                pass
+            if any(person.count(",") > 2 for person in re.split(r"\s+and\s+", value)):
+                wrong.append("a name has too many commas")
+    return wrong, more
+
+
+def differences(record, other):
+    """Names the fields in which two entries disagree. A field that one of them lacks is no difference."""
+    one, two = record.plain, other.plain
+
+    def said(entry, name):
+        return " ".join(REPAIRS.get(name, str)(entry.get(name) or "").casefold().split())
+
+    pairs = {name: (said(one, name), said(two, name)) for name in one if name not in ("key", "title")}
+    pairs["year"] = year_of(one), year_of(two)
+    pairs["journal"] = [said(entry, "journal") or said(entry, "journaltitle") for entry in (one, two)]
+    pairs["title"] = key(one.get("title")) or "none", key(two.get("title")) or "none"
+    pairs["type"] = record.found.kind, other.found.kind
+    return [name for name, (left, right) in pairs.items() if left and right and left != right] + ["remark"] * any("%" in gap for gap in record.gaps())
+
+
+TWIN = "title, author and year"
+
+
+def apart(one, two):
+    """Can two entries with the same title, author and year be two papers? Yes when each has a place that the other lacks, and they share none."""
+    here, there = ({name for name in PLACES if entry.get(name)} for entry in (one, two))
+    return here and there and not here & there
+
+
+def repeated(records):
+    """(entry, earlier entry, what they share, the fields in which they disagree)."""
+    seen = {}
+    for record in records:
+        entry = record.plain
+        title, names, year = key(entry.get("title")), key(entry.get("author") or entry.get("editor")), year_of(entry)
+        title = title if len(title) >= 15 else ""
+        shared = {"DOI": bare_doi(entry.get("doi")), "key": record.key.lower(), TWIN: (title, names, year) if title and names and year else "", "title": title}
+        old = []
+        for what, value in shared.items():
+            if old and what in (TWIN, "title"):
+                break  # a common DOI or key counts more
+            for other in seen.get((what, value), ()) if value else ():
+                differ = ["paper"] if what == "title" else differences(record, other)
+                if what != TWIN or not differ and not apart(entry, other.plain):
+                    old.append((other, what, differ))
+        other, what, differ = min(old, key=lambda found: bool(found[2]), default=(None, "", []))
+        if other:
+            yield record, other, what, differ
+        for what, value in shared.items():  # a copy leads later ones to the first entry
+            seen.setdefault((what, value), []).append(record if differ or not other else other)
+
+
+def in_order(pieces, records, args):
+    """The sorted file. BibTeX wants each @string before its use, and an entry that others name in crossref after them."""
+    kept = dict.fromkeys(records)
+    first, blank, rest = pieces[0][0].rpartition("\n\n")
+    head, blocks = [first if blank else rest], []
+    for at, (before, piece) in enumerate(pieces):
+        before = (before if at else rest if blank else "").strip()
+        before += "\n" if before else ""
+        if isinstance(piece, str):
+            head.append(before + piece)
+        elif piece in kept:
+            blocks.append((piece, before + piece.source(args.layout)))
+        else:
+            head.append(before)  # a remark on a removed entry
+    parents = {value.strip() for record in kept for name, _, value in record.fields if name == "crossref"}
+
+    def sort_key(block):
+        entry = block[0].plain
+        author = key_parts(entry)[0] if entry.get("author") or entry.get("editor") else ""
+        return {"key": block[0].key.lower(), "year": year_of(entry), "author": author, "title": letters(entry.get("title"))}[args.sort]
+
+    blocks.sort(key=sort_key, reverse=args.descending)
+    blocks.sort(key=lambda block: (block[0].key in parents, not sort_key(block)))
+    return "\n\n".join(filter(None, [part.strip() for part in head] + [source for _, source in blocks]))
+
+
+def tell(line):
+    print(f"# {line}", file=sys.stderr)
+
+
+def merge_repeated(records, dedupe):
+    """Names repeated entries. Returns {removed entry: the one that stays}, and the entries to look at."""
+    gone, bad = {}, {}
+    for record, other, what, differ in repeated(records):
+        if differ or not dedupe:
+            tell(f"{record.key}: same {what} as {other.key}" + ("" if what == "title" else f", but another {', '.join(differ)}" if differ else "; --dedupe removes it"))
+            if what not in (TWIN, "title"):
+                bad[record] = record.key
+            continue
+        gone[record] = other
+        has, entry = {field[0]: field for field in other.fields}, record.plain
+        for name, raw, value in record.fields:
+            if raw[1:-1] != value and raw.strip() != value.strip():
+                raw = f"{{{value}}}"  # a name from @string can be defined further down
+            if name not in has:
+                other.fields.append([name, raw, value])
+            elif entry[name] and not other.plain[name]:
+                has[name][1:] = raw, value
+        tell(f"{record.key}: removed, same {what} as {other.key}")
+    return gone, bad
+
+
+def rekey(records):
+    """Gives each entry the key of `papers cite`, and returns {old key: new key}."""
+    used, stay, renamed = set(), set(), {}
+    for record in records:  # a key of this form stays, so that a second run changes nothing
+        family, year, word = key_parts(record.plain)
+        if record.key and record.key not in used and (not family + word or re.fullmatch(rf"{family}{year}{word}(?:[b-z]|\d+)?", record.key)):
+            used.add(record.key)
+            stay.add(record)
+            renamed[record.key] = record.key
+    for record in records:
+        if record not in stay:
+            old, record.key = record.key, fresh_key(record.plain, used)
+            renamed.setdefault(old, record.key)
+            tell(f"{old or 'no key'} -> {record.key}")
+    return renamed
+
+
+def tidy(run, args):
+    run.rows = None  # no request, so no line about rows and cost
+    source = source_of(args.file)
+    mark, text = re.fullmatch("(\ufeff?)(.*)", source, re.S).groups()
+    windows = "\n" in text and text.count("\n") == text.count("\r\n")
+    text, pieces, last, skip = text.replace("\r\n", "\n") if windows else text, [], 0, 0  # pieces: (text before, an entry or the text of a @string)
+    for found in scan(text):
+        if found.start < skip or "%" in text[skip:found.start].rpartition("\n")[2] or not (found.key or found.fields or found.kind in NO_ENTRIES):
+            continue  # inside another entry, commented out, or no entry
+        if not found.end:
+            raise Fail(f"line {text.count(chr(10), 0, found.start) + 1}: cannot read the entry {found.key} to its end; look for a missing brace or comma. Nothing is written")
+        skip = found.end
+        if found.kind != "comment":
+            pieces.append((text[last:found.start], text[found.start:found.end] if found.kind in NO_ENTRIES else Record(text, found)))
+            last = found.end
+    records, tail = [piece for _, piece in pieces if isinstance(piece, Record)], text[last:]
+    if not records:
+        raise Fail(f"no BibTeX entry in {args.file}")
+
+    total = len(records)
+    repaired = {} if args.no_fix else {name: sum(record.change((name,), repair) for record in records) for name, repair in REPAIRS.items()}
+    gone, bad = merge_repeated(records, args.dedupe)
+    records = [record for record in records if record not in gone]
+    welcome = collections.defaultdict(list)
+    for record in records:
+        wrong, more = needs(record)
+        if wrong:
+            bad[record] = record.key or record.plain.get("title", "")[:60]
+            tell(f"{record.key or 'no key'}: {'; '.join(wrong)}")
+        for name in more:
+            welcome[name].append(record.key or "no key")
+    for name, keys in welcome.items():
+        tell(f"could add {name}: {', '.join(keys[:10])}" + (f" and {len(keys) - 10} more" if len(keys) > 10 else ""))
+    kept = {record.key for record in records}
+    renamed = rekey(records) if args.rekey else {}
+    for record, other in gone.items():
+        if record.key and record.key not in kept and record.key not in renamed:
+            renamed[record.key] = other.key
+            tell(f"{record.key} -> {other.key}")
+    for record in records:
+        record.change(LINKS, lambda keys: re.sub(r"[^\s,]+", lambda m: renamed.get(m[0], m[0]), keys))
+
+    if args.sort:
+        text = in_order(pieces, records, args) + "\n\n" + tail.strip()
+        text = text.rstrip() + "\n"
+    else:
+        text = "".join(before.rstrip() if piece in gone else before + (piece if isinstance(piece, str) else piece.source(args.layout)) for before, piece in pieces) + tail
+    data = (mark + (text.replace("\n", "\r\n") if windows else text)).encode("utf-8", "surrogateescape")
+    if args.out:
+        openalex.write_whole(Path(args.out).resolve(), data)
+    else:
+        sys.stdout.flush()
+        sys.stdout.buffer.write(data)
+        sys.stdout.flush()
+    fixed = ", ".join(f"{name} {count}" for name, count in repaired.items() if count)
+    tell(f"{total:,} entries" + (f", {len(gone):,} removed" if gone else "") + (f" | repaired: {fixed}" if fixed else "") + (f" | written to {args.out}" if args.out else ""))
+    if bad:
+        raise Fail(f"look at {len(bad)} of {total}: {' | '.join(bad.values())}")
 
 
 # ---------------------------------------------------------------- command line
@@ -2880,6 +3207,17 @@ def arguments(argv):
     five.add_argument("ids", nargs="+", help="DOI, PMID, PMCID, arXiv or OpenAlex ID; - reads stdin")
     five.add_argument("--style", default="bibtex", help="bibtex, ris, csl, or a CSL style name such as apa")
     five.set_defaults(run=cite)
+
+    last = commands.add_parser("tidy", help="repair, sort and deduplicate a BibTeX file without a request; names missing fields; exit 1 if an entry needs a look")
+    last.add_argument("file", help="a BibTeX file; - reads stdin. It changes only when --out names it")
+    last.add_argument("--out", help="write to this file")
+    last.add_argument("--dedupe", action="store_true", help="remove the later of two entries for one paper when they disagree in no field; the first gets the fields it lacks")
+    last.add_argument("--rekey", action="store_true", help="give keys such as piwowar2018state, and print old -> new, because your text cites the old ones")
+    last.add_argument("--sort", choices=("key", "year", "author", "title"))
+    last.add_argument("--descending", action="store_true", help="with --sort: last first")
+    last.add_argument("--layout", action="store_true", help="one field on each line, in one order; else the text stays as it is")
+    last.add_argument("--no-fix", action="store_true", help="do not repair pages, DOIs and the signs between names")
+    last.set_defaults(run=tidy, fresh=False)
     args = parser.parse_args(argv)
     args.select = None
     if args.command == "map" and not args.out:
@@ -2895,6 +3233,8 @@ def main(argv=None):
         args.run(run, args)
     except (Fail, OSError) as problem:
         run.report()
+        if isinstance(problem, OSError) and problem.filename and problem.strerror:
+            problem = f"{problem.filename}: {problem.strerror}"
         print(f"ERROR: {problem}", file=sys.stderr)
         return 1
     run.report()

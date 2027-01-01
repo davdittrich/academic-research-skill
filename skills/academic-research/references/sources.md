@@ -103,6 +103,28 @@ Not used: the search of MPRA and of EconPapers (`robots.txt` closes both to prog
 
 BibTeX styles write titles in small letters. The script puts braces around words that need their capitals: `{DNA}`, `{AlphaFold}`, and names in a title written like a sentence. It cannot tell a name from other words when a title has a capital on each word (`Trust in Germany`, `Hepatitis A Vaccination`): add those braces yourself. Mathematics and TeX commands in a title stay as they are (`$$\Lambda $$CDM` becomes `{$\Lambda$}{CDM}`), and a dollar sign that means money is escaped.
 
+## What `papers tidy` changes
+
+`papers tidy references.bib --out tidied.bib` asks no service. It repairs three things and leaves every other character as it is, with your own fields, remarks and `@string` lines:
+
+- pages: `pp. 1123-30` becomes `1123--1130`. `045101-1` and `10-1` stay, because they can be an article number or a page of a chapter.
+- DOIs: the address in front goes.
+- names: `;` and ` & ` between them become `and`. Braces keep the name of an organisation together: `{Smith & Co}`.
+
+On stderr it names missing fields, years and DOIs that cannot be right, and repeated entries. Exit 1 means that an entry needs a look; the file is written all the same. The last line counts entries, removals and repairs. Nothing is written when an entry is not closed, or when the file has no entry or is no text. The file keeps its encoding and its line ends.
+
+| Option | Effect |
+|---|---|
+| `--dedupe` | Removes the later of two entries with the same title that share the DOI, the key, or all authors and the year, when no field says something else in both. The first entry gets the fields it lacks. Otherwise both stay, and stderr says so. Names must be written alike: `Card, D.` is not `Card, David` |
+| `--rekey` | Gives keys such as `piwowar2018state`. The text that cites the old keys must change too: stderr lists `old -> new`, also for removed entries |
+| `--sort key`, `year`, `author` or `title` | `--descending` turns the order round. An entry that others name in `crossref` comes after them, because BibTeX needs that |
+| `--layout` | One field on each line, in one order. An entry with a `%` remark inside stays as it is |
+| `--no-fix` | No repairs |
+
+Several files become one with `cat a.bib b.bib | papers tidy - --dedupe --out all.bib`.
+
+It does not ask whether a reference is right: that is `papers check`.
+
 ## What became of a paper
 
 `papers check` adds three columns to each reference. None of them changes the verdict.

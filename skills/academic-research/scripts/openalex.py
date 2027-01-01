@@ -16,6 +16,7 @@ import collections
 import csv
 import datetime
 import difflib
+import errno
 import gzip
 import hashlib
 import http.client
@@ -25,6 +26,7 @@ import math
 import os
 import random
 import re
+import shutil
 import sys
 import tempfile
 import time
@@ -86,7 +88,8 @@ class Run:
         of = "" if self.total is None else f" from {self.total:,} records" if self.grouped else f" of {self.total:,}"
         left = "" if self.left is None else f", ${self.left:.4f} left today"
         saved = f", {self.reused:,} saved answers used" if self.reused else ""
-        print(f"# {self.rows:,} rows{of} | cost ${math.fsum(self.costs):.4f}{left}{saved}", file=sys.stderr)
+        if self.rows is not None:
+            print(f"# {self.rows:,} rows{of} | cost ${math.fsum(self.costs):.4f}{left}{saved}", file=sys.stderr)
         if self.oql:
             print(f"# query: {' '.join(self.oql.split())}", file=sys.stderr)
         for text in self.warnings:
@@ -136,13 +139,30 @@ def saved_answer(file):
     return None
 
 
+def write_whole(file, data):
+    """Threads, other runs and a full disk never leave half a file."""
+    if file.exists() and not file.is_file():
+        file.write_bytes(data)  # a device or a pipe
+        return
+    if not file.parent.is_dir():
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(file))  # else the error names the temporary file
+    with tempfile.NamedTemporaryFile(dir=file.parent, delete=False) as part:
+        try:
+            part.write(data)
+            part.close()
+            if file.exists():
+                shutil.copymode(file, part.name)
+            os.replace(part.name, file)
+        except OSError:
+            os.unlink(part.name)
+            raise
+
+
 def save_answer(file, raw):
     """Best effort: a folder that cannot be written costs only the saving."""
     with suppress(OSError):
         file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(dir=file.parent, delete=False) as part:
-            part.write(gzip.compress(raw, 1))
-        os.replace(part.name, file)  # threads and other runs never see half a file
+        write_whole(file, gzip.compress(raw, 1))
 
 
 def drop_old_answers():

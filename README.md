@@ -63,6 +63,7 @@ Ask in your own words. The agent loads the skill when a request is about scholar
 - "What is known about the effect of default options on organ donation? Give me the main reviews."
 - "Do a literature review on trust games across cultures. Here is my Scopus export."
 - "Check the bibliography in `paper.bib`. Is anything retracted or wrong?"
+- "Tidy `paper.bib`: remove the repeated entries and sort it by author."
 - "Which references will reviewers expect in my paper on the minimum wage? My draft is `paper.bib`."
 - "Which papers that cite this DOI came out since 2024?"
 - "Get me the methods section of arXiv:1706.03762."
@@ -76,6 +77,7 @@ The two scripts also work without an agent. Run these commands in `skills/academ
 python3 scripts/papers.py search '("trust game" OR reciprocity) AND culture' --since 2010 --out found.csv --log search-log.md
 python3 scripts/papers.py read arXiv:1706.03762 --folder papers
 python3 scripts/papers.py check references.bib
+python3 scripts/papers.py tidy references.bib --dedupe --sort author --out tidied.bib
 python3 scripts/papers.py cite 10.7717/peerj.4375 --style apa
 python3 scripts/openalex.py list authors --search "Jennifer Doudna" --limit 5
 ```
@@ -95,6 +97,7 @@ python3 scripts/openalex.py list authors --search "Jennifer Doudna" --limit 5
 | Check references | `papers check` | Wrong, missing, repeated and retracted references, and also known replications, published versions of working papers, and public data. It reads BibTeX, RIS and CSV files, for example from Zotero, and plain lists with one reference in each line |
 | Check claims | `papers quotes` | Whether each quote, and each number in its claim, is in the paper, and on which PDF page |
 | Cite | `papers cite` | BibTeX, RIS, CSL-JSON, or a style such as APA |
+| Tidy a BibTeX file | `papers tidy` | Corrected page ranges, DOIs and lists of names. On request it removes repeated entries, sorts, and gives uniform keys such as `piwowar2018state`. The rest of the file stays as it is, and missing fields are named |
 | Count | `oa list`, `oa oql` | Publications, citations and open access by author, institution, field or year |
 
 `papers` stands for `scripts/papers.py` and `oa` for `scripts/openalex.py`.
@@ -147,7 +150,7 @@ For a quick question the agent takes a short route with one search, reading and 
 flowchart TD
     U[Your request] --> S["SKILL.md<br/>route and review steps"]
     S -.->|when needed| R["references/<br/>choice of sources, OpenAlex queries"]
-    S --> P["papers.py<br/>search, screen, read, check, cite"]
+    S --> P["papers.py<br/>search, screen, read, check, cite, tidy"]
     S --> O["openalex.py<br/>counts, lists, snowballing"]
     P --> O
     P --> C["Cache of 24 hours<br/>and shared clock for rate limits"]
@@ -169,6 +172,8 @@ flowchart TD
 
 **Checking.** `check()` looks up each DOI in the registry and compares title, first author, year, volume and first page. When volume or page differs, it names what the registry has. A reference without a DOI is searched by title in OpenAlex and then in Crossref. The verdict `unknown` means that a source did not answer. It is kept apart from `not found`, because a failed lookup does not show that a paper was invented.
 
+**Tidying.** `tidy()` asks no service and changes your file only when `--out` names it. It takes two entries as one paper when they share the title and the DOI, the key, or all authors and the year, and when no field disagrees. The entry that stays gets the fields it lacks. All other repeated entries stay and are named.
+
 **Staying within limits.** `turn()` keeps one clock for all running commands, so that two searches at the same time do not exceed the limit of a service. Answers are saved for 24 hours in `~/.cache/academic-research`.
 
 | Part | File | Main functions |
@@ -177,7 +182,7 @@ flowchart TD
 | Search and merging | `skills/academic-research/scripts/papers.py` | `search`, `translate`, `merge`, `details`, `from_…` for each source |
 | Screening and networks | the same | `rank`, `similar`, `network`, `path`, `citation_map` |
 | Full text and quotes | the same | `read`, `full_text`, `headings`, `quotes` |
-| References | the same | `check`, `compare`, `find_reference`, `cite` |
+| References | the same | `check`, `compare`, `find_reference`, `cite`, `tidy` |
 | OpenAlex, cache, ranking | `skills/academic-research/scripts/openalex.py` | `call`, `snowball`, `expected`, `cocited`, `similar`, `fused`, `oql` |
 
 ## How well it works
@@ -191,6 +196,7 @@ The parts were tested against published reviews and labelled data. The main resu
 - **Screening order.** On 18 labelled reviews from the SYNERGY data (De Bruin et al., 2023), the first 10% of the ranked papers held 69% of the relevant ones. With words alone it was 63%.
 - **Open full text.** Programs could read an open copy of 38 of 90 papers from nine reviews, and of 38 of 100 papers from economics.
 - **One query is not enough.** In nine reviews on health and psychology, the first 100 rows of OpenAlex and of PubMed together held 24% of the papers that the reviews cite. This is why the skill uses several queries and follows citations.
+- **Tidying.** In 118 different `.bib` files, 73 repeated entries were removed and no value was lost. A second run changed nothing.
 - **Speed.** For ten papers, checking takes about 5 seconds, and reading or citing as BibTeX about 4. Checking 200 references with a DOI takes about 15 seconds. Without a DOI, 40 take about 20, and longer when OpenAlex does not have them, because Crossref answers one search at a time. A style such as APA takes longer, because doi.org writes each entry separately.
 
 [references/measurements.md](skills/academic-research/references/measurements.md) has all tests, including the methods that were tried and dropped. The tests measure single steps. Whole reviews with and without the skill have not been compared yet.

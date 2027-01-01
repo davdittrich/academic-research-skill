@@ -344,11 +344,12 @@ class PapersTest(unittest.TestCase):
             self.addCleanup(patch.stop)
 
     def run_cli(self, *argv):
-        out, err = io.StringIO(), io.StringIO()
+        out, err = io.TextIOWrapper(io.BytesIO(), encoding="utf-8", newline=""), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = papers.main([str(arg) for arg in argv])
+        out.flush()
         self.err = err.getvalue()
-        return code, out.getvalue()
+        return code, out.buffer.getvalue().decode()
 
     def rows(self, *argv, code=0):
         got, out = self.run_cli(*argv)
@@ -1314,6 +1315,172 @@ class PapersTest(unittest.TestCase):
         (self.folder / "list.txt").write_text(f"@NASA (2019, May 3). We land [Tweet].\nBerg J. {TITLE}. Journal. 2019;5.\n", encoding="utf-8")
         self.assertEqual(len(self.rows("check", self.folder / "list.txt", code=1)), 2)
 
+    def file(self, name, text):
+        (self.folder / name).write_text(text, encoding="utf-8")
+        return self.folder / name
+
+    def tidied(self, text, *argv, code=0):
+        got, out = self.run_cli("tidy", self.file("own.bib", text), *argv)
+        self.assertEqual(got, code, self.err)
+        self.assertEqual((self.folder / "own.bib").read_text(encoding="utf-8"), text)
+        return out
+
+    def test_an_unclosed_entry_takes_nothing_from_the_next(self):
+        text = "@article{a, title={A}, year=2019\n\n@article{b, title={B}, year=2020}\n"
+        self.assertEqual([(entry["key"], entry["title"]) for entry in papers.bibtex(text)], [("a", "A"), ("b", "B")])
+        self.assertEqual(self.tidied("% mine\n" + text, code=1), "")
+        self.assertIn("line 2", self.err)
+        self.tidied("@article{a, title={A, year=2019}\n@article{b, title={B}}\n", code=1)
+        for value in ("{a \\{ b}", '"a \\{ b"', "{a [0,1\\}}"):
+            text = "@misc{a, abstract=" + value + ", doi={10.1000/a}}\n@misc{b, title={B \\{1\\}}, year={2020}}\n"
+            self.assertEqual([(entry["key"], entry.get("doi")) for entry in papers.bibtex(text)], [("a", "10.1000/a"), ("b", None)])
+            self.tidied(text, code=1)
+            self.assertIn("line 1", self.err)
+
+    def test_tidy_repairs_values_and_keeps_the_rest(self):
+        text = ('% Encoding: UTF-8\n@string{aer = "American Economic Review"}\n\n@Article{a,\n  author = "Smith, J.; M{\\"u}ller, K. & Lee, A;",\n  title={{DNA} \\& {Trust; a & b}},\n'
+                '  journal = aer # { B},\n  % old = {x},\n  my.note={keep, me}, year=2019, volume={1},\n  pages = {pp. 1123-30}, doi={https://doi.org/10.1000/A_b}\n}\n@comment{@article{no, pages={1-2}}}\n'
+                '% @article{old, pages={1-2}}\n@misc(b, title={B}, year={2020}, author={AT&T Labs and M&uuml;ller \\& Co})\n')
+        want = (text.replace("Smith, J.; ", "Smith, J. and ").replace("K. & Lee, A;", "K. and Lee, A").replace("pp. 1123-30", "1123--1130").replace("https://doi.org/", ""))
+        self.assertEqual(self.tidied(text), want)
+        self.assertEqual(self.tidied(want), want)
+        self.assertEqual(self.tidied(text, "--no-fix"), text)
+        self.assertEqual(self.server.seen, [])
+        for raw, good in {"1-5": "1--5", "583--589": "583--589", "12\u201315": "12--15", "045101-1": "045101-1", "115403-4": "115403-4", "e0123": "e0123", "S12-S18": "S12--S18",
+                          "1,123-9,130": "1,123-9,130", "10500-1": "10500-1", "10-1": "10-1", "583-9": "583--589", "11023-38": "11023--11038", "p. 7": "7", "xii-xv": "xii-xv"}.items():
+            with self.subTest(raw):
+                line = "@misc{a, title={T}, year={2019}, pages={%s}}\n"
+                self.assertEqual(self.tidied(line % raw), line % good)
+
+    def test_tidy_names_what_an_entry_lacks(self):
+        self.tidied("@article{a, title={T}, date={2019-05-01}, journaltitle={J}}\n@book{b, editor={E}, title={T2}, publisher={P}, year={19}, doi={x}}\n"
+                    "@inbook{c, title={T3}, crossref={b}}\n@misc{d, title={T4}, year={2001}, author={Smith, J., Lee, K., Park, L.}}\n", code=1)
+        self.assertIn("a: no author\n", self.err)
+        self.assertIn("# could add pages: a\n", self.err)
+        self.tidied("".join(f"@book{{b{n}, title={{T{n}}}, editor={{E}}, year={{2001}}, publisher={{P}}}}\n" for n in range(12)))
+        self.assertIn("could add isbn: b0, b1, b2, b3, b4, b5, b6, b7, b8, b9 and 2 more\n", self.err)
+        self.tidied("@article{a, title={T}, date={2019-05-01}, journaltitle={J}}\n@book{b, editor={E}, title={T2}, publisher={P}, year={19}, doi={x}}\n"
+                    "@inbook{c, title={T3}, crossref={b}}\n@misc{d, title={T4}, year={2001}, author={Smith, J., Lee, K., Park, L.}}\n", code=1)
+        self.assertIn("b: year is 19; doi is x", self.err)
+        self.assertIn("d: a name has too many commas", self.err)
+        self.assertNotIn("c: ", self.err)
+
+    def test_tidy_removes_only_the_same_paper(self):
+        one = "@article{%s, title={Editorial}, author={Li, A}, journal={J}, year={2019}%s}\n"
+        for first, second, differs in ((", pages={1-2}", ", pages={90-95}", "pages"), (", volume={1}", ", volume={2}", "volume"), (", note={mine}", ", note={yours}", "note"),
+                                       (", date={2019-05}", ", date={2019-06}", "date"), (", doi={10.1000/a}", ", doi={10.1000/b}", "doi")):
+            with self.subTest(second):
+                text = one % ("k", first) + one % ("k", second)
+                self.assertEqual(self.tidied(text, "--dedupe", "--no-fix", code=1), text)
+                self.assertIn(f"k: same key as k, but another {differs}", self.err)
+        text = ("@misc{a, title={{G}rowth}, author={Li, A}, year={2019}, doi={}}\n% remark\n@misc{a, title={Growth}, date={2019-05}, doi={https://doi.org/10.1000/A}, pages={1-5}}\n"
+                "@misc{c, title={Growth}, year={2019}, doi={10.1000/a}, pages={1--5}}\n@misc{z, title={Part}, year={2019}, crossref={c}}\n")
+        out = self.tidied(text, "--dedupe", "--no-fix")
+        self.assertEqual(out, "@misc{a, title={{G}rowth}, author={Li, A}, year={2019}, doi={https://doi.org/10.1000/A},\n  date = {2019-05},\n  pages = {1-5}}\n% remark\n"
+                              "@misc{z, title={Part}, year={2019}, crossref={a}}\n")
+        self.assertIn("c -> a\n", self.err)
+        out = self.tidied(text, "--dedupe", "--rekey")
+        self.assertIn("crossref={li2019growth}", out)
+        for line in ("a -> li2019growth\n", "c -> li2019growth\n"):
+            self.assertEqual(self.err.count(line), 1, self.err)
+        text = ("@misc{a, title={First}, year={2001}, doi={10.1000/x}}\n@string{jf = {Journal}}\n@misc{b, title={Second}, year={2002}}\n"
+                "@misc{b, title={First}, year={2001}, doi={10.1000/x}, journal=jf, month=jan}\n@misc{c, title={Part}, year={2001}, xref={b}}\n")
+        out = self.tidied(text, "--dedupe")
+        self.assertIn("xref={b}", out)
+        self.assertNotIn("b -> a", self.err)
+        self.assertIn("  journal = {Journal},\n  month = jan}", out)
+        text = "@misc{k, title={T}, year={2019}, journal={One}}\n@misc{k, title={T}, date={2019}, journaltitle={Other}}\n"
+        self.assertEqual(self.tidied(text, "--dedupe", code=1), text)
+        self.assertIn("another journal\n", self.err)
+        text = "@misc{a, title={T}, year={2001}}\n@misc{a, title={T},\n % seen\n year={2001}}\n"
+        self.assertEqual(self.tidied(text, "--dedupe", code=1), text)
+        for title, told in (("Fourteen chars", False), ("Fifteen letters!!", False), ("Fifteen letter s2", True)):
+            self.tidied(f"@misc{{a, title={{{title}}}, year={{2019}}}}\n@misc{{b, title={{{title}}}, year={{2018}}}}\n")
+            self.assertEqual("b: same title as a" in self.err, told, title)
+
+    def test_tidy_finds_copies_without_a_common_doi_or_key(self):
+        one = "@%s{%s, title={Growth of firms in towns}, author={Li, A}, journal={J}, year={%s}%s}\n"
+        for first, second in ((", pages={1--5}, volume={2}", ", pages={1--5}, doi={10.1000/a}"), ("", ", url={https://example.org/a}")):
+            with self.subTest(second):
+                text = one % ("article", "a", "2019", first) + one % ("article", "b", "2019", second)
+                self.tidied(text)
+                self.assertIn("b: same title, author and year as a; --dedupe removes it\n", self.err)
+                entry, = papers.bibtex(self.tidied(text, "--dedupe"))
+                self.assertIn(second.split("={")[-1].strip("}"), entry.values())
+        for kind, year, first, second in (("article", "2019", ", volume={1}", ", volume={2}"), ("article", "2020", "", ""), ("article", "", "", ""), ("book", "2019", "", ""),
+                                          ("article", "2019", ", chapter={2}", ", pages={300--320}"), ("article", "2019", ", howpublished={x.org/a}", ", url={x.org/b}")):
+            with self.subTest(kind + year + second):
+                text = one % ("article", "a", "2019", first) + one % (kind, "b", year, second)
+                code, out = self.run_cli("tidy", self.file("t.bib", text), "--dedupe")
+                self.assertEqual(out, text)
+                self.assertIn("b: same title as a\n", self.err)
+        text = "@book{s, title={Another}, editor={E}, publisher={P}, year={2001}}\n" + one % ("misc", "b", "2019", "") + one % ("misc", "s", "2019", "")
+        self.assertEqual(self.tidied(text, "--dedupe", code=1), text)
+        self.assertIn("s: same key as s, but another", self.err)
+
+    def test_tidy_says_what_it_did(self):
+        file, out = self.file("t.bib", "@misc{a, title={T}, year={2001}, pages={1-2}, author={A & B}}\n@misc{b, title={T}, year={2001}, pages={3-4}}\n@misc{b, title={T}, year={2001}, pages={3-4}}\n"), self.folder / "o.bib"
+        self.assertEqual(self.run_cli("tidy", file, "--dedupe", "--out", out)[0], 0)
+        self.assertTrue(self.err.endswith(f"# 3 entries, 1 removed | repaired: pages 3, author 1 | written to {out}\n"), self.err)
+        self.assertEqual(self.run_cli("tidy", self.folder / "no.bib")[0], 1)
+        self.assertEqual(self.err, f"ERROR: {self.folder / 'no.bib'}: No such file or directory\n")
+        self.assertEqual(self.run_cli("tidy", file, "--out", self.folder / "no" / "o.bib")[0], 1)
+        self.assertIn(f"ERROR: {self.folder / 'no' / 'o.bib'}: No such file or directory\n", self.err)
+
+    def test_tidy_gives_keys_that_stay(self):
+        entry = "@article{%s, author={Smith, J.}, title={Growth of %s}, journal={J}, date={2020-01}}\n"
+        text = (entry % ("a", "z") + entry % ("b", "a") + "@misc{rus, author={\u0418\u0432\u0430\u043d}, title={\u041c\u0438\u0440}, year={2019}}\n@misc{\n title={Part}, year={2001}, crossref={b}}\n")
+        once = self.tidied(text, "--rekey", "--sort", "title")
+        self.assertIn("a -> smith2020growth\n", self.err)
+        keys = {entry["title"]: entry["key"] for entry in papers.bibtex(once)}
+        self.assertEqual(keys, {"Growth of z": "smith2020growth", "Growth of a": "smith2020growthb", "\u041c\u0438\u0440": "rus", "Part": "anon2001part"})
+        self.assertIn("crossref={smith2020growthb}", once)
+        self.assertEqual(self.tidied(once, "--rekey", "--sort", "title"), once)
+        self.assertIn("@misc{schulz2006aging,", self.tidied("@misc{s, author={James H Schulz; Robert H Binstock}, title={Aging nation}, year={2006}}\n", "--rekey"))
+        used = set()
+        self.assertEqual(len({papers.fresh_key({"author": "Li", "year": "2019", "title": "T"}, used) for _ in range(40)}), 40)
+
+    def test_tidy_sorts_and_keeps_parents_last(self):
+        text = ("% mine\n@misc{b, title={B}, year={2001}, crossref={a}}\n\n% about c\n@misc{c, title={C}, year={1999}}\n@misc{a, title={A}, year={1990}}\n"
+                "@string{s = {S}}\n@misc{d, title={D}}\n@comment{jabref-meta: x}\n")
+        want = ("% mine\n\n@string{s = {S}}\n\n% about c\n@misc{c, title={C}, year={1999}}\n\n@misc{b, title={B}, year={2001}, crossref={a}}\n\n@misc{d, title={D}}\n\n"
+                "@misc{a, title={A}, year={1990}}\n\n@comment{jabref-meta: x}\n")
+        self.assertEqual(self.tidied(text, "--sort", "year", code=1), want)
+        self.assertEqual(self.tidied(want, "--sort", "year", code=1), want)
+        out = self.tidied(text, "--sort", "year", "--descending", code=1)
+        self.assertEqual([entry["key"] for entry in papers.bibtex(out)], ["b", "c", "d", "a"])
+
+    def test_tidy_lays_entries_out(self):
+        text = '@Misc{a, note={n}, year = 2001 , title="T"}\n@misc{b, title={B},\n % why\n year={2001}}\n'
+        self.assertEqual(self.tidied(text, "--layout"), '@misc{a,\n  title = "T",\n  year  = 2001,\n  note  = {n}\n}\n@misc{b, title={B},\n % why\n year={2001}}\n')
+
+    def test_tidy_writes_the_file_it_read(self):
+        file = self.folder / "own.bib"
+        file.write_bytes(b"@misc{a, title={T}, year={2001}, pages={1-2}}\r\n% end\r\n")
+        self.assertEqual(self.run_cli("tidy", file, "--out", file), (0, ""))
+        self.assertEqual(file.read_bytes(), b"@misc{a, title={T}, year={2001}, pages={1--2}}\r\n% end\r\n")
+        for raw in (b"@misc{a, title={T}, year={2001}, pages={1-2}}\r\n% mixed\n\n\n", b"@misc{a, title={T}, year={2001}, pages={1-2}}", b"@misc{a, title={Fa\x8dade \xfc}, year={2001}, pages={1-2}}\n% M\xc3\xbcller \xfc\n", b"\xef\xbb\xbf@misc{a, title={T}, year={2001}, pages={1-2}}\n"):
+            file.write_bytes(raw)
+            file.chmod(0o640)
+            link = self.folder / "link.bib"
+            link.unlink(missing_ok=True)
+            link.symlink_to(file)
+            self.assertEqual(self.run_cli("tidy", link, "--out", link), (0, ""))
+            self.assertEqual(file.read_bytes(), raw.replace(b"1-2", b"1--2"))
+            self.assertEqual((file.stat().st_mode & 0o777, link.is_symlink(), sorted(part.name for part in self.folder.glob("*"))), (0o640, True, ["link.bib", "own.bib"]))
+            with mock.patch("os.replace", side_effect=OSError("disk full")):
+                self.assertEqual(self.run_cli("tidy", file, "--sort", "key", "--out", file)[0], 1)
+            self.assertEqual(len(list(self.folder.glob("*"))), 2)
+            self.assertEqual(file.read_bytes(), raw.replace(b"1-2", b"1--2"))
+        file.write_bytes(b"@misc{a, title={T}, year={2001}, pages={11\x9612}}\n")
+        self.assertIn("pages={11--12}", self.run_cli("tidy", file)[1])
+        file.write_bytes(b"@misc{x, title={T}, author={M\xfcller, A}, year={2001}}\n")
+        self.assertEqual(self.run_cli("tidy", file, "--rekey", "--out", file)[0], 0)
+        self.assertEqual(file.read_bytes(), b"@misc{muller2001t, title={T}, author={M\xfcller, A}, year={2001}}\n")
+        file.write_text("no entry\n", encoding="utf-8")
+        self.assertEqual(self.run_cli("tidy", file)[0], 1)
+        self.assertIn("no BibTeX entry", self.err)
+
     def test_files_of_other_programs_are_read(self):
         bib = "@article{x, author={M\u00fcller, Hans}, title={Trust and reciprocity in small societies}, doi={10.1000/trust}, volume={99}}"
         ris = "TY  - JOUR\nAU  - M\u00fcller, Hans\nTI  - Trust and reciprocity in small societies\nDO  - 10.1000/trust\nVL  - 99\nSP  - 5\nER  - \n"
@@ -1379,6 +1546,12 @@ class PapersTest(unittest.TestCase):
 
     def test_a_repeated_identifier_gives_one_entry(self):
         self.assertEqual(self.run_cli("cite", "10.1000/good", "10.1000/good")[1].count("@article"), 1)
+        self.server.works["W5"] = {**work(5, "The limits of trust", "x", type="report"), "doi": None}
+        for style, count in (("bibtex", "@"), ("csl", '"title"')):
+            with self.subTest(style):
+                code, out = self.run_cli("cite", "W5", "https://openalex.org/W5", "10.1000/good", "https://doi.org/10.1000/GOOD", "--style", style)
+                self.assertEqual((code, out.count(count)), (0, 2), out)
+                self.assertIn("https://doi.org/10.1000/GOOD: same paper as 10.1000/good", self.err)
 
     def test_latex_accepts_every_field(self):
         record = crossref("10.1000/asco", volume="38", issue="15_suppl", page="e24_1-e24_9", author=[{"family": "Shepherd,", "given": " Massey H.", "suffix": ", Jr."}])
