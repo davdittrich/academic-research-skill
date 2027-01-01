@@ -109,6 +109,10 @@ def api_key(name="OPENALEX_API_KEY", file="openalex.conf"):
     return ""
 
 
+def chunks(values, size):
+    return [values[start:start + size] for start in range(0, len(values), size)]
+
+
 def pool():
     return ThreadPoolExecutor(8 if api_key() else 4)  # without a key, 8 run into the per-second limit
 
@@ -134,9 +138,9 @@ def cache_folder():
 
 
 def saved_answer(file):
-    with suppress(OSError, EOFError, ValueError, zlib.error):
+    with suppress(OSError, EOFError, zlib.error):  # a damaged file counts as none
         if time.time() - file.stat().st_mtime < KEEP:
-            return json.loads(gzip.decompress(file.read_bytes()))
+            return gzip.decompress(file.read_bytes())
     return None
 
 
@@ -176,9 +180,9 @@ def drop_old_answers():
 def call(run, path, params=None, body=None):
     url = API + path + ("?" + urllib.parse.urlencode(params) if params else "")
     file = cache_folder() / hashlib.sha256(json.dumps([url, body]).encode()).hexdigest()
-    if not run.fresh and (answer := saved_answer(file)) is not None:
+    if not run.fresh and (raw := saved_answer(file)):
         run.reused += 1
-        return answer
+        return json.loads(raw)
     headers = {"Accept-Encoding": "gzip", "User-Agent": "academic-research-skill"}
     if api_key():
         headers["Authorization"] = "Bearer " + api_key()
@@ -209,7 +213,8 @@ def call(run, path, params=None, body=None):
         except urllib.error.HTTPError as error:
             raw = error.read()
             if error.headers.get("Content-Encoding") == "gzip":
-                raw = gzip.decompress(raw)
+                with suppress(OSError, EOFError, zlib.error):
+                    raw = gzip.decompress(raw)
             message, reason = explain(raw)
             spent = reason in ("daily_budget", "insufficient_credits", "not_enough_credits")
             retry = error.code == 429 and not spent or error.code >= 500 and reason != "query_timeout"
@@ -219,7 +224,7 @@ def call(run, path, params=None, body=None):
             if not retry or asked > MAX_WAIT:
                 raise problem from None
             wait = max(wait, asked)
-        except (OSError, http.client.HTTPException, ValueError) as error:
+        except (OSError, EOFError, zlib.error, http.client.HTTPException, ValueError) as error:
             problem = Fail(f"no usable answer from OpenAlex: {error}")
         if attempt < TRIES - 1:
             time.sleep(wait)
@@ -277,7 +282,6 @@ def walk(run, fetch, limit, size=PAGE, split=None):
             pages = itertools.chain([first], workers.map(lambda n: fetch(per_page=size, page=n), rest))
         seen = set()
         for page in pages:
-            run.note(page)
             for record in page["results"]:
                 if len(seen) < want and record["id"] not in seen:
                     seen.add(record["id"])
@@ -479,8 +483,7 @@ def resolve(run, entity, wanted, select):
                 batches["doi"].append(key[4:])
             elif key.startswith("W"):
                 batches["openalex"].append(key)
-    filters = [f"{field}:{'|'.join(values[start:start + PAGE])}"
-               for field, values in batches.items() for start in range(0, len(values), PAGE)]
+    filters = [f"{field}:{'|'.join(batch)}" for field, values in batches.items() for batch in chunks(values, PAGE)]
 
     def fetch(chosen):
         try:
@@ -673,10 +676,10 @@ def snowball(run, args):
         query = {"filter": ",".join([f"openalex:{'|'.join(batch)}", *args.filter]), "per_page": PAGE,
                  "select": TEXT_FIELDS + ",doi"}
         return {short(record["id"]): word_counts(record) for record in call(run, "/works", query)["results"]
-                if (short(record.get("doi")) or "").lower() not in read_dois}
+                if short(record.get("doi")).lower() not in read_dois}
 
     def load(works):
-        return workers.map(texts, [works[start:start + PAGE] for start in range(0, len(works), PAGE)])
+        return workers.map(texts, chunks(works, PAGE))
 
     with pool() as workers:
         search = workers.submit(near, run, args.about) if args.about else None

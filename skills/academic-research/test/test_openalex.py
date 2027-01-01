@@ -526,6 +526,19 @@ class OpenAlexTest(unittest.TestCase):
         self.run_cli("list", "works", "--sample", "5", "--log", str(log))
         self.assertNotIn("None", log.read_text(encoding="utf-8"))
 
+    def test_a_cut_answer(self):
+        packed = openalex.gzip.compress(b'{"results": []}' * 50)
+        for code in (200, 500):
+            def cut(handler, *_):
+                handler.send_response(code)
+                handler.send_header("Content-Encoding", "gzip")
+                handler.end_headers()
+                handler.wfile.write(packed[:-12])
+            with mock.patch.object(Api, "do_GET", cut), self.assertRaises(openalex.Fail):
+                openalex.call(openalex.Run(), "/works", {"filter": f"doi:{code}"})
+            self.assertEqual(self.sleep.call_count, openalex.TRIES - 1)
+            self.sleep.reset_mock()
+
     def test_documented_commands_parse(self):
         commands = list(documented())
         self.assertGreater(len(commands), 30)

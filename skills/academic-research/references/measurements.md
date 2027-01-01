@@ -58,6 +58,8 @@ After OpenAIRE, OpenAlex adds the most in both samples. The default order of Ope
 
 Meaning finds 6% more. So it is one source among the others, not a file of its own. In the first 20 rows all differences are within chance (95% intervals: one source -6 to 20, two files -48 to 10, match and citations -3 to 38), except that meaning alone is worse. So the script keeps its order. Citations favour the last line, because the lists of reviews favour cited papers.
 
+**Before the first marks, keep the order of the search.** In 39 reviews, without OpenAlex, 62,171 rows held 1,877 references. The first 50 rows of each review held 347 in the order of the search. Ordered by likeness to the title of the review they held 157, to the words of the query 154. Both orders joined gave 316 and 351, within chance of 347. So `papers rank` does not ask for the question.
+
 Of 90 references of these reviews, OpenAlex has the abstract of 59, and OpenAlex or Europe PMC of 84. `papers search` asks both. An open full text could be read for 38 of the 90, although OpenAlex marks 56 as open: publishers refuse programs. In a second sample, 100 references from economics papers, 38 could be read; 8 of these texts came from CORE and need its key.
 
 **Follow citations without OpenAlex.** `papers similar` finds the papers that stand in the same reference lists as the seeds. In 13 of these reviews, with 5 references as seeds, 200 rows held 247 of the 706 hidden references. The 200 works that cite the most seeds held 40. Many publishers withhold their lists from Semantic Scholar, so the script takes the missing ones from Crossref; without them it was 202.

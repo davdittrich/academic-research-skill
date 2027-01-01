@@ -40,6 +40,8 @@ papers search '(payment OR reward) AND "blood donation"' --own meaning="does pay
 
 - The translation looks in title and abstract. In OpenAlex it looks in keywords too, and in arXiv in all fields.
 - AND beside OR needs brackets: `(a OR b) AND c`. Without them the sources read a query differently, so the script refuses it.
+- A phrase needs a word: `"5:2 diet"` has 71 hits in PubMed, `"5:2"` has 187,242, because every ratio matches.
+- A common word finds other topics: `fasting` also finds "fasting glucose". Write the phrase.
 - OpenAIRE takes four operators (AND, OR, NOT) in a query. The script divides a longer one into parts that together find the same, and joins the rows. More than five parts joined with AND cannot be divided.
 - PubMed reports phrases that it does not know; the script passes this on as `pubmed ignored`. The rest of the query still ran, so the result is broader or narrower than you meant. Change the phrase.
 - OpenAlex finds word forms by itself (`trust` finds `trusting`). PubMed, Europe PMC and ERIC do not: write the forms with OR.
@@ -62,7 +64,7 @@ papers search '(payment OR reward) AND "blood donation"' --own meaning="does pay
 | `reviews` | Works that cite many papers of this network | Reviews, but also theses and books |
 | `authors`, `journals`, `institutions` | Their number of papers in the network; `weight` is the sum of PageRank over these | Who writes much on it. One famous paper gives a high `weight`. The `id` works in `oa list works --filter author.id:A…` |
 
-Take 3 to 20 seeds from one topic: seeds from two topics give a network of both. A seed with more than 10,000 citations is not followed to the works that cite it; a warning says so. `--title` looks in titles only. At most 100 rows; published review reports (`Peer Review #1 of …`) are left out. New papers without a Crossref DOI are missing. If the service does not answer, use `papers similar` or `oa snowball`.
+Take 3 to 20 seeds from one topic: seeds from two topics give a network of both. A seed with more than 10,000 citations is not followed to the works that cite it; a warning says so. `--title` looks in titles only. At most 100 rows. New papers without a Crossref DOI are missing. If the service does not answer, use `papers similar` or `oa snowball`.
 
 `papers map` takes the reference lists of all papers from OpenAlex, or from Semantic Scholar and Crossref when OpenAlex refuses. It names the 20 works that most of them cite and that are not among them: about one in six fits, so judge them. Papers without any line are off the topic, new, or without a reference list; the script tells these apart.
 

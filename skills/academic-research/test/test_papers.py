@@ -405,7 +405,7 @@ class PapersTest(unittest.TestCase):
         table = self.folder / "found.csv"
         table.write_text("id,title,year,cited_by_count,is_retracted\nW1,One,2001.0,12.0,TRUE\nW2,Two,,,\n")
         rows = self.rows("rank", table, "--columns", "id,year,cited_by_count,is_retracted")
-        self.assertEqual([list(row.values()) for row in rows], [["W1", "2001", "12", "True"], ["W2", "", "0", "False"]])
+        self.assertEqual([list(row.values()) for row in rows], [["W1", "2001", "12", "True"], ["W2", "", "", "False"]])
 
     def test_the_last_mark_counts_under_any_identifier(self):
         found, marks = self.folder / "found.csv", self.folder / "marks.csv"
@@ -419,7 +419,7 @@ class PapersTest(unittest.TestCase):
         found.write_text(f"id,doi,title,authors,year\nW2,10.1000/x,{row}\nW1,,{row}\n")  # one paper by its title
         marks.write_text("id,mark\nW1,exclude\n")
         self.rows("rank", found, "--marks", marks)
-        self.assertIn("not in the files: w1", self.err)
+        self.assertRegex(self.err, "not in the files.*: 1; give all files: w1")
 
     def test_identifiers_in_an_address(self):
         for end in ("/full", "/abstract", "/pdf", "/epdf", "/full/html"):
@@ -690,7 +690,7 @@ class PapersTest(unittest.TestCase):
         self.assertIn("include, exclude or unsure", self.err)
         marks.write_text("id,mark\n10.1000/nowhere,include\n")
         self.ranked(found, "--marks", marks)
-        self.assertIn("not in the files: 10.1000/nowhere", self.err)
+        self.assertRegex(self.err, "not in the files.*: 10.1000/nowhere")
 
     def test_rank_uses_shared_references(self):
         found, marks = self.screening()
@@ -1329,6 +1329,87 @@ class PapersTest(unittest.TestCase):
         self.server.broken = {"/openalex": 403}
         papers.namesake(openalex.Run(), crossref("10.3386/w2", title), papers.is_working_paper)
         self.assertEqual(len(self.asked("crossref")), 1)
+
+    def test_the_names_in_openaire(self):
+        record = {"mainTitle": TITLE, "authors": [{"fullName": "Carter S", "name": "S", "surname": "Carter"}, {"fullName": "null Mohamad Arif", "name": None, "surname": "Mohamad Arif"},
+                                                  {"fullName": "Clifton, Peter"}]}
+        self.assertEqual(papers.openaire_row(record)["authors"], "S Carter; Mohamad Arif; Peter Clifton")
+        record["authors"] = [{"fullName": "van der Linden, Sander", "name": "Sander", "surname": "Linden"}, {"fullName": "Magnus, Johannesson", "name": "Magnus", "surname": "Johannesson"},
+                             {"fullName": "Espinosa, J. R.", "name": "Espinosa", "surname": "J. R."}]
+        self.assertEqual(papers.openaire_row(record)["authors"], "Sander van der Linden; Magnus Johannesson; J. R. Espinosa")
+
+    def test_an_unknown_count_is_no_zero(self):
+        for impact in ({}, {"citationImpact": {"citationCount": 0}}):  # OpenAIRE gives 0 also for much cited papers
+            self.assertIsNone(papers.openaire_row({"mainTitle": TITLE, "indicators": impact})["cited_by_count"])
+        row = {"title": TITLE, "doi": "10.1000/x"}
+        self.assertEqual(papers.merge([("a", [row])])[0]["cited_by_count"], "")
+        self.assertEqual(papers.merge([("a", [row]), ("b", [{**row, "cited_by_count": 0}])])[0]["cited_by_count"], 0)
+        found = self.folder / "found.csv"
+        found.write_text(f"id,title,doi,cited_by_count\n10.1000/good,{TITLE},10.1000/good,\n10.1000/pulled,Another paper about trust,10.1000/pulled,3\n")
+        code, _ = self.run_cli("map", found, "--out", self.folder / "map.html")
+        self.assertEqual(code, 0, self.err)
+
+    def test_the_warning_names_the_missing_details(self):
+        self.server.broken = {"/openalex": 400}
+        self.rows("search", "trust", "--sources", "pubmed")
+        self.assertIn("some rows lack OpenAlex ID, citations or abstract: ", self.err)
+
+    def test_review_reports_are_left_out(self):
+        titles = ['Review for "Trust in small societies"', "Decision letter for \u201cTrust in small societies\u201d", 'Author response for "Trust in small societies"',
+                  "Peer Review #1 of \"Trust in small societies (v0.1)\"", "Decision letter: Trust in small societies", "Review for the working clinician of trust", "Trust"]
+        docs = {"response": {"numFound": len(titles), "docs": [{"title": title, "id": f"EJ{n}"} for n, title in enumerate(titles)]}}
+        with mock.patch.object(Sources, "on_eric", lambda source, *_: source.reply(docs)):
+            self.assertEqual({row["title"] for row in self.rows("search", "trust", "--sources", "eric")}, set(titles[-2:]))
+        self.assertIn("# 5 review reports and letters left out", self.err)
+        args = papers.arguments(["search", "trust", "--columns", "id,title"])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            papers.deliver(openalex.Run(), args, [], [("crossref", [papers.crossref_row(crossref("10.1000/r", "Review report", type="peer-review")),
+                                                                    {"doi": "10.1000/untitled"}])])  # a work that no index knows has no title
+        self.assertEqual(out.getvalue().split(), ["id,title", "10.1000/untitled,"])
+
+    def test_a_minus_sign_with_a_space(self):
+        text = "HbA1c fell (\u2212 0.11%, 95%CI: \u2212 0.50% to 0.28%) vs. \u2212 3 and then 9 \u2212 7 points"
+        (self.folder / "a.txt").write_text(text, encoding="utf-8")
+        for claim, verdict in (("-0.11 (-0.50 to 0.28), -3, 9 and 7", "found"), ("0.11", "found"), ("-7", "number not in quote: -7"), ("-0.28", "number not in quote: -0.28")):
+            (self.folder / "e.csv").write_text(f'file,quote,claim\na.txt,"{text}","{claim}"\n', encoding="utf-8")
+            self.assertEqual(self.rows("quotes", self.folder / "e.csv", code=verdict != "found")[0]["verdict"], verdict)
+
+    def test_more_behind_a_title_alone(self):
+        known = papers.facts(crossref("10.1000/good"))
+        for more in (". 2019", " (2019).", ", 2019", ". https://doi.org/10.1000/good", ". 2019. doi:10.1000/good", ". doi.org/10.1000/good", ". DOI 10.1000/good"):
+            self.assertEqual(papers.compare({"raw": TITLE + more, "doi": "10.1000/good" if "good" in more else ""}, known), [], more)
+        self.assertEqual(papers.compare({"raw": TITLE + ". 1990"}, known), ["year"])
+        self.assertEqual(papers.compare({"raw": f"Smith, A. {TITLE}. 2019"}, known), ["first author"])
+        census = papers.facts(crossref("10.1000/good", "Trust in the villages of the north in 2019"))
+        self.assertEqual(papers.compare({"raw": "Trust in the villages of the north in 2019"}, census), [])
+
+    def test_marks_of_files_that_are_not_given(self):
+        found, marks = self.folder / "found.csv", self.folder / "marks.csv"
+        found.write_text("id,title\nW99,New\n")
+        marks.write_text("id,mark\n" + "".join(f"W{n},include\n" for n in range(10, 30)))
+        self.rows("rank", found, "--marks", marks)
+        self.assertIn("not in the files and so without effect: 20; give all files: w10 w11 w12 w13 w14 \u2026", self.err)
+
+    def test_open_copies_for_more_than_one_request(self):
+        found = [{"lines": [], "paper": {"doi": f"10.1000/{n}"}, "name": str(n), "troubles": []} for n in range(501)]
+        asked = []
+
+        def s2(run, service, path="", params=None, body=None, **more):
+            asked.append(len(body["ids"]))
+            if len(asked) == 1:
+                raise openalex.Fail("none", 400)
+            return [{"openAccessPdf": {"url": "https://example.org/a.pdf"}}] * len(body["ids"])
+        with mock.patch.object(papers, "fetch_json", s2), mock.patch.object(papers, "full_text", lambda *_: ("PDF", ["Text"])):
+            papers.add_s2_texts(openalex.Run(), found, self.folder)
+        self.assertEqual((asked, sum(bool(one["lines"]) for one in found)), ([500, 1], 1))
+
+    def test_a_bracket_in_a_phrase(self):
+        self.assertEqual(papers.translate('"f(x" AND growth'), '"f(x" AND growth')
+        self.assertEqual(papers.divide('("f(x" OR a) AND (b OR c) AND (d OR e)'), ['"f(x" AND (b OR c) AND (d OR e)', 'a AND (b OR c) AND (d OR e)'])
+        for query in ("(a AND b", 'a AND "b', '"f(x" AND (growth'):
+            with self.assertRaisesRegex(openalex.Fail, "not closed"):
+                papers.translate(query)
 
     # similar
 
