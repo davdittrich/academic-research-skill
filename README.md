@@ -98,7 +98,7 @@ python3 scripts/openalex.py list authors --search "Jennifer Doudna" --limit 5
 | Connect | `papers path`, `papers map` | How two papers are linked, or a picture of many as one web page. The map also names works that several of your papers cite and you do not have, retracted works they cite, and papers that share authors |
 | Read | `papers read` | The open full text as plain text, with the line number of each section |
 | Check references | `papers check` | Wrong, missing, repeated and retracted references, and also known replications, published versions of working papers, and public data. It reads BibTeX, RIS and CSV files, for example from Zotero, and plain lists with one reference in each line |
-| Check claims | `papers quotes` | Whether each quote, and each number in its claim, is in the paper, and on which PDF page. With it the agent compares a whole draft with the papers it cites, sentence by sentence |
+| Check claims | `papers quotes` | Whether each quote, and each number in its claim, is in the paper, and on which PDF page or in which section. With it the agent compares a whole draft with the papers it cites, sentence by sentence |
 | Weigh a claim | the agent, with the commands above | The studies for and against one claim, with their methods and sizes, and the likely reason why they differ |
 | Cite | `papers cite` | BibTeX, RIS, CSL-JSON, or a style such as APA |
 | Tidy a BibTeX file | `papers tidy` | Corrected page ranges, DOIs and lists of names. On request it removes repeated entries, sorts, gives uniform keys such as `piwowar2018state`, and puts braces around `{DNA}` and names in titles. The rest of the file stays as it is, and missing fields are named |
@@ -118,6 +118,7 @@ python3 scripts/openalex.py list authors --search "Jennifer Doudna" --limit 5
 | [PubMed](https://pubmed.ncbi.nlm.nih.gov), [Europe PMC](https://europepmc.org) | Medicine, biology, health, psychology; preprints from bioRxiv and medRxiv |
 | [arXiv](https://arxiv.org) | Computer science, machine learning, physics, statistics |
 | [EconBiz](https://www.econbiz.de), [RePEc NEP](https://nep.repec.org) | Economics, with the newest working papers |
+| [ClinicalTrials.gov](https://clinicaltrials.gov) | Registered trials, also those without a paper |
 | [INSPIRE](https://inspirehep.net) | High-energy physics and astronomy |
 | [ERIC](https://eric.ed.gov) | Education |
 | [CORE](https://core.ac.uk) (Knoth et al., 2023) | Full texts in repositories; needs a free key |
@@ -126,7 +127,7 @@ python3 scripts/openalex.py list authors --search "Jennifer Doudna" --limit 5
 | [Open Library](https://openlibrary.org) | Books in a reference list that the indexes of papers lack |
 | [Unpaywall](https://unpaywall.org) (Piwowar et al., 2018) | Open copies; used only when you give an email address |
 
-The skill uses only lawful open copies. When it finds none, it gives you a link through your library, or suggests interlibrary loan or a message to the author.
+The skill uses only lawful open copies. When it finds none, it gives you a link through your library and asks you for the PDF.
 
 Google Scholar is missing because it has no interface for programs. No single index is enough for a review in any case (Gusenbauer & Haddaway, 2020). [references/sources.md](skills/academic-research/references/sources.md) says which sources to choose for each field, and which ones were left out and why.
 

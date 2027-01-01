@@ -7,7 +7,7 @@
 | Field | `--sources` | Why |
 |---|---|---|
 | Any | `openalex,openaire,s2,pubmed` (default) | OpenAlex, OpenAIRE and Semantic Scholar cover all fields. PubMed adds papers also outside medicine |
-| Medicine, health, biology | `openalex,openaire,s2,pubmed,europepmc` | Europe PMC adds preprints (bioRxiv, medRxiv, Research Square and others) |
+| Medicine, health, biology | `openalex,openaire,s2,pubmed,europepmc` | Europe PMC adds preprints (bioRxiv, medRxiv, Research Square and others). `trials` is ClinicalTrials.gov: a review of treatments must name trials that ended without a paper |
 | Psychology | `openalex,openaire,s2,pubmed,europepmc` | Add `eric` for schools and learning |
 | Education | `openalex,openaire,s2,eric` | ERIC holds reports and theses that have no DOI |
 | Economics, econometrics, business | `openalex,openaire,s2,crossref,econbiz,core` | EconBiz holds working papers and books, and has subject terms. CORE holds papers from repositories, also MPRA. For the newest working papers add [NEP](#economics-the-services-of-repec) |
@@ -45,6 +45,7 @@ papers search '(payment OR reward) AND "blood donation"' --own meaning="does pay
 - OpenAIRE takes four operators (AND, OR, NOT) in a query. The script divides a longer one into parts that together find the same, and joins the rows. More than five parts joined with AND cannot be divided.
 - PubMed reports phrases that it does not know; the script passes this on as `pubmed ignored`. The rest of the query still ran, so the result is broader or narrower than you meant. Change the phrase.
 - OpenAlex finds word forms by itself (`trust` finds `trusting`). PubMed, Europe PMC and ERIC do not: write the forms with OR.
+- `trials` finds word forms by itself, and nothing for a part of a word: `incentive` also finds `incentives`, `incentiv*` finds none. `type` gives the state of the trial and whether it has results. `--since` and `--until` mean its start. Leave the NCT numbers out of `papers check`, `read` and `cite`: a trial is cited by the address in `oa_url`.
 - Crossref has no AND, OR and NOT. It ranks by the words of the query, so the hits it reports are in the millions and only the first rows count. A part after NOT is left out.
 - OpenAIRE, Europe PMC, INSPIRE and Semantic Scholar rows come in order of citations, so new papers come late. Use `--since` for them.
 - `meaning` takes a sentence and gives the 50 closest works of OpenAlex, also those that use other words. It costs $0.001.
@@ -88,7 +89,7 @@ Not used: the search of MPRA and of EconPapers (`robots.txt` closes both to prog
 ## What `papers read` writes
 
 - Headings are marked with `##`, parts of a section with `###`. PMC and web pages name their headings. In a PDF or a text from CORE the script looks for the usual names and for numbers that run 1, 2, 3. The list can lack a section: search the file when methods or results are not in it.
-- `[page 7]` stands where page 7 of the PDF starts. Headers, footers and page numbers that repeat are left out, so a sentence that runs over the page stays whole. `papers quotes` gives the page of each quote. It counts the pages of the file: the printed number can differ.
+- `[page 7]` stands where page 7 of the PDF starts. Headers, footers and page numbers that repeat are left out, so a sentence that runs over the page stays whole. `papers quotes` gives the page of each quote, or the section where a text has no pages. It counts the pages of the file: the printed number can differ.
 
 ## What `papers check` catches
 

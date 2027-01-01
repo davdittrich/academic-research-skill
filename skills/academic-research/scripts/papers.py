@@ -75,6 +75,7 @@ URLS = {
     "arxiv_papers": "https://arxiv.org",
     "unpaywall": "https://api.unpaywall.org/v2",
     "datacite": "https://api.datacite.org/dois",
+    "trials": "https://clinicaltrials.gov/api/v2/studies",
     "doi": "https://doi.org",
     "openlibrary": "https://openlibrary.org/search.json",
     "inciteful": "https://incitefulmed.com/academic/mcp",
@@ -236,7 +237,7 @@ def fetch(run, service, path="", params=None, accept="*/*", tries=0, timeout=TIM
     raise problem
 
 
-NEEDS = {"crossref": "message", "econbiz": "hits", "eric": "response", "openaire": "header"}  # the field that every good answer has
+NEEDS = {"crossref": "message", "econbiz": "hits", "eric": "response", "openaire": "header", "trials": "studies"}  # the field that every good answer has
 
 
 def fetch_json(run, service, path="", params=None, accept="application/json", body=None, tries=0, needs=""):
@@ -599,6 +600,26 @@ def from_eric(run, query, own, since, until, limit):
     return asked, answer["numFound"], rows
 
 
+def from_trials(run, query, own, since, until, limit):
+    """Registered trials, also those without a paper. The years are those of the start."""
+    places = ("BriefTitle", "OfficialTitle", "BriefSummary", "Condition", "InterventionName", "Keyword")  # a word can stand anywhere in a protocol
+    asked = own or translate(query, lambda term: f"({' OR '.join(f'AREA[{place}]{term}' for place in places)})")
+    if since or until:
+        asked = f"({asked}) AND AREA[StartDate]RANGE[{f'{since}-01-01' if since else 'MIN'}, {f'{until}-12-31' if until else 'MAX'}]"
+    answer = fetch_json(run, "trials", "", {"query.term": asked, "pageSize": limit, "countTotal": "true", "fields":
+                                            "NCTId,BriefTitle,OverallStatus,StartDate,LeadSponsorName,BriefSummary,EnrollmentInfo,HasResults"})
+    rows = []
+    for study in answer["studies"]:
+        part = collections.defaultdict(dict, study["protocolSection"])
+        number, people_in = part["identificationModule"]["nctId"], part["designModule"].get("enrollmentInfo") or {}
+        rows.append({"id": number, "title": part["identificationModule"].get("briefTitle"), "oa_url": f"https://clinicaltrials.gov/study/{number}",
+                     "year": whole(((part["statusModule"].get("startDateStruct") or {}).get("date") or "")[:4]) or None,
+                     "source": f"ClinicalTrials.gov, {(part['sponsorCollaboratorsModule'].get('leadSponsor') or {}).get('name') or 'no sponsor'}",
+                     "type": f"trial {(part['statusModule'].get('overallStatus') or 'unknown').replace('_', ' ').lower()}{', with results' if study.get('hasResults') else ''}",
+                     "abstract": (f"{people_in['count']} participants{' planned' if people_in.get('type') == 'ESTIMATED' else ''}. " if people_in.get("count") else "") + untagged(part["descriptionModule"].get("briefSummary"))})
+    return asked, answer.get("totalCount"), rows
+
+
 def from_s2(run, query, own, since, until, limit):
     signs = {"AND ": "+ ", "OR ": "| ", "NOT ": "-"}
     asked = own or re.sub(r'"[^"]*"|(?<![^\s(])(?:AND|OR|NOT) ', lambda m: signs.get(m[0], m[0]), translate(query, together))
@@ -838,7 +859,7 @@ def from_inspire(run, query, own, since, until, limit):
 
 SOURCES = {"openalex": from_openalex, "pubmed": from_pubmed, "europepmc": from_europepmc, "arxiv": from_arxiv,
            "econbiz": from_econbiz, "eric": from_eric, "s2": from_s2, "openaire": from_openaire, "core": from_core,
-           "crossref": from_crossref, "inspire": from_inspire, "nep": from_nep, "meaning": from_meaning}
+           "crossref": from_crossref, "inspire": from_inspire, "nep": from_nep, "trials": from_trials, "meaning": from_meaning}
 
 
 def merge(lists):
@@ -859,7 +880,7 @@ def merge(lists):
     for n, (_, record) in enumerate(records):
         for kind in ("id", *IDS):
             value = str(record.get(kind) or "").lower()
-            if value and (kind != "id" or re.fullmatch(r"w\d+", value)):
+            if value and (kind != "id" or re.fullmatch(r"(?:w|nct)\d+", value)):
                 parent[top(n)] = top(owner.setdefault((kind, value), n))
     groups = collections.defaultdict(list)
     for n in range(len(records)):
@@ -1049,6 +1070,13 @@ def cited_works(run, papers):
 def rank(run, args):
     """Papers without a mark, best first: near the included ones in words and cited works, far from the excluded ones, early in the files."""
     papers, marks, marked = screened(run, args)
+    if args.only:
+        known = {name: paper for paper in reversed(papers) for name in numbers(paper)}
+        found = {raw: next((known[name] for name in (raw.lower(), *map(str.lower, identify(raw).values())) if name in known), None) for raw in args.only}
+        if lost := [raw for raw, paper in found.items() if not paper]:
+            run.warn(f"not in the files: {' '.join(lost)}")
+        args.columns = args.columns or (None if args.out else "id,title,year,type,abstract")
+        return openalex.write(run, args, list({id(paper): paper for paper in found.values() if paper}.values()))
     kinds = {mark: [n for n, name in enumerate(marked) if name and marks[name][0] == mark] for mark in MARKS}
     reasons = collections.Counter(marks[marked[n]][1] or "no reason" for n in kinds["exclude"])
     chosen = {(papers[n]["id"], surname(papers[n]["authors"])) for n in kinds["include"] if papers[n]["authors"]}
@@ -1633,7 +1661,7 @@ def deliver(run, args, lines, lists, limit=None):
     rows = merge(lists + details(run, merge(lists)))
     if args.known:
         present = set().union(*map(numbers, rows))
-        lost = [raw for raw in args.known if not present & {str(v).lower() for v in identify(raw).values()}]
+        lost = [raw for raw in args.known if not present & {raw.lower(), *map(str.lower, identify(raw).values())}]
         tell(f"known papers found: {len(args.known) - len(lost)} of {len(args.known)}")
         if lost:
             run.warn(f"known papers not found: {' '.join(lost)}")
@@ -1656,7 +1684,7 @@ def jats(raw):
             tag = local(child)
             if tag in ("title", "article-title"):
                 if text := plain(child):
-                    lines.append("#" * min(depth, 6) + " " + text)
+                    lines.append(text if local(node) == "caption" else "#" * min(depth, 6) + " " + text)  # the text after a figure still belongs to the section
             elif tag in ("p", "disp-formula", "disp-quote", "verse-group", "term"):
                 lines.append(plain(child))
             elif tag == "table-wrap":
@@ -1677,6 +1705,7 @@ def jats(raw):
             visit(summary, 2)
     for part in (body, root.find(".//{*}floats-group"), root.find(".//{*}back")):
         if part is not None:
+            lines += ["## Figures and tables"] if local(part) == "floats-group" else []
             visit(part, 1)
     return [line for line in lines if line]
 
@@ -1793,6 +1822,7 @@ def headings(lines):
     """{place: "## " or "### "} of the lines that are probably headings: known names, and numbers that run 1, 2, 3."""
     full = [n for n, line in enumerate(lines) if line and not PAGE.fullmatch(line)]
     free = lambda n: not 0 <= n < len(lines) or not lines[n]
+    dense = "\n\n" not in re.sub(r"\n*\[page \d+\]\n*", "\n", "\n".join(lines)).strip("\n")  # some texts have no empty line within their pages
     joined_up = lambda n: re.sub(r"\b([A-Z]) (?=[A-Z]{2})", r"\1", lines[n])  # small capitals come out as I NTRODUCTION
     bare = lambda line: re.sub(r"^\W*\d+\W*|\d+", "", line)
     often = collections.Counter(bare(line) for line in lines if line)
@@ -1801,7 +1831,7 @@ def headings(lines):
         line = joined_up(this)
         if len(line) > 100:
             continue
-        if (name := SECTION.fullmatch(line.rstrip(".: "))) and often[bare(lines[this])] < 4 and (free(this - 1) or free(this + 1) or line.isupper()):
+        if (name := SECTION.fullmatch(line.rstrip(".: "))) and often[bare(lines[this])] < 4 and (dense or free(this - 1) or free(this + 1) or line.isupper()):
             names[this] = name
         if not (match := NUMBERED.match(line + " ")):
             continue
@@ -2229,14 +2259,15 @@ def quotes(run, args):
         if name not in texts:
             path = next((path for path in (Path(name), folder / name) if path.is_file()), None)
             lines = text_of(path).splitlines() if path else []
-            starts, pages, text = [], [""], ""  # one string, because a sentence can run over the end of a line or a page
+            starts, pages, heads, text = [], [""], [""], ""  # one string, because a sentence can run over the end of a line or a page
             for line in lines:
                 starts.append(len(text))
                 turn = PAGE.fullmatch(line)
                 pages.append(turn[1] if turn else pages[-1])
+                heads.append(line.lstrip("# ") if line.startswith(("## ", "### ")) else heads[-1])
                 text += "" if turn else essence(line)
-            texts[name] = path, starts, pages, text, lines
-        path, starts, pages, text, lines = texts[name]
+            texts[name] = path, starts, pages, heads, text, lines
+        path, starts, pages, heads, text, lines = texts[name]
         parts = [essence(part) for part in re.split(r"\[?(?:\.\s?\.\s?\.|\u2026)\]?", quote)]
         at, first = 0, None
         for part in filter(None, parts):
@@ -2261,7 +2292,7 @@ def quotes(run, args):
         bad += verdict != "found"
         line = bisect.bisect_right(starts, first) if first is not None and at >= 0 else 0
         near = nearest(quote, text, starts, lines) if verdict == "missing" else None
-        rows.append({"row": number, "verdict": verdict, "file": name, "page": pages[line], "line": line or "", "quote": quote[:80],
+        rows.append({"row": number, "verdict": verdict, "file": name, "page": pages[line], "section": heads[line], "line": line or "", "quote": quote[:80],
                      "nearest": f"{f'page {pages[near[0]]}, ' if pages[near[0]] else ''}line {near[0]}: {near[1]}" if near else ""})
     openalex.write(run, args, rows)
     if bad:
@@ -2953,7 +2984,7 @@ def replications(run, dois):
         for paper in (paper for papers in answer["results"].values() for paper in papers):
             if (doi := bare_doi(paper["doi"])) in dois:
                 studies = (paper["record"].get("replications") or []) + (paper["record"].get("reproductions") or [])
-                found[doi] = "; ".join(f"{study['type']} {study.get('year') or ''}".strip() + f": {study.get('outcome') or 'no result given'}, "
+                found[doi] = "; ".join(f"{study['type']} {study.get('year') or ''}".strip() + f" of a study in it: {study.get('outcome') or 'no result given'}, "
                                        f"{study.get('doi') or study.get('url') or 'no address'}" for study in studies)
     return found
 
@@ -3798,6 +3829,7 @@ def arguments(argv):
     six = commands.add_parser("rank", parents=[shared], help="the next papers to screen, best first, from the marks made so far")
     six.add_argument("files", nargs="+", help="--out files of search, similar or snowball")
     six.add_argument("--marks", metavar="FILE", help="CSV file with the columns id, mark (include, exclude or unsure) and reason")
+    six.add_argument("--only", nargs="+", metavar="ID", help="print these rows with their abstracts and order nothing, for the titles that you chose from a list")
     six.add_argument("--limit", type=openalex.positive, default=50, help="50 if left out")
     six.add_argument("--columns", help=f"{columns}, else id,title,year")
     six.set_defaults(run=rank)
@@ -3811,7 +3843,7 @@ def arguments(argv):
     eight = commands.add_parser("network", parents=[shared, finder], help="what surrounds known papers: later work, basic papers, reviews, people")
     eight.add_argument("ids", nargs="+", help="DOI, PMID (pmid:…), arXiv or OpenAlex ID; - reads stdin")
     eight.add_argument("--show", choices=VIEWS, default="similar",
-                       help="similar: linked by citations, in a second; citing: the works that cite them, first those that cite most of them or build on them, then by citations a year; cited: their references, "
+                       help="similar: linked by citations, in a second; citing: the works that cite them, first those that cite most of them, then by citations a year, three times as much for those that build on them; cited: their references, "
                             "by fame; important: what the field around them rests on; recent: the same for the last 3 years; reviews: papers that "
                             "cite much of the field; authors, journals, institutions")
     eight.add_argument("--title", metavar="WORDS", help="each word must be in the title")

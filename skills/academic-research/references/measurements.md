@@ -225,3 +225,21 @@ On 2027-01-01, again without OpenAlex budget for the skill:
 - **Notes.** `papers check` gave only `not found` for most notes. For 13 notes it now gives the work itself or a reprint 4 times and the nearest one 8 times, of which 2 are a reply. For 2 invented references it gives none. Of equal records it takes the most cited one, not a reprint or a comment. The hint comes from 20 candidates of Crossref, which take no longer than 5; a match must be among the first 5, because with 20 an invented reference got a DOI. 36 references from a Crossref sample kept their verdict and DOI.
 - **A dead host.** One address that did not answer held `papers read` for 82 seconds, because HTTP and HTTPS were tried twice each. It now costs 20 seconds once: nine papers took 26 seconds, and more than 85 before.
 - **Order of citing works.** The mark "builds on the seed" came before all citations, so a work with 401 citations stood at place 160. Citations a year now count three times for marked works: of 11 works that the agents chose, 9 stand in the first 103, before 4.
+
+## Three more tasks with and without the skill
+
+On 2027-01-02 six agents of one model did three tasks, each once with the skill and once without any. The skill had no OpenAlex budget.
+
+| Task | Tokens with / without | Seconds with / without | Calls with / without | Result with / without |
+|---|---|---|---|---|
+| Find the sources for a paragraph with 8 gaps and some wrong statements | 105,000 / 109,000 | 153 / 204 | 14 / 25 | All corrected / all corrected |
+| Facts from six known papers | 103,000 / 134,000 | 83 / 129 | 16 / 21 | One paper as abstract only / all six read |
+| Table of human studies: GLP-1 drugs and alcohol since 2024 | 143,000 / 155,000 | 157 / 210 | 16 / 30 | 54 studies, many as conference abstracts / 49 studies and 17 reviews |
+
+With the skill the agents used 12% fewer tokens and 28% less time. What the runs showed, and what changed:
+
+- **The sixth paper.** A web search found it as a PDF on the page of a course. Step 5 now says to search the web before asking the user.
+- **Studies.** The two tables share 36 DOIs. Nearly all studies that the skill's agent lacked stood in its own search results, at places 11 to 437. The quick way now says to read 300 titles, and `papers rank --only` prints the abstracts of the chosen ones.
+- **Trials.** Without the skill, a finished trial was found only through a press release. `--sources trials` gives it and 41 others in less than a second.
+- **Replications.** Three agents took the failed replication of one study for a failure of a whole paper with many studies. The text of the column now says "of a study in it".
+- **Headings.** In a text without empty lines `sections` named no methods or results. In 120 PDFs, with their empty lines taken out for the test, 1,015 headings are now marked, and about 94% of these are right.

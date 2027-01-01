@@ -179,6 +179,12 @@ class Sources(BaseHTTPRequestHandler):
         self.reply({"response": {"numFound": 1, "docs": [{"title": "Social skills in a class of thirty", "author": ["Li, Bo"],
                                                            "publicationdateyear": 2020}]}})
 
+    def on_trials(self, rest, params):
+        self.reply({"totalCount": 42, "studies": [
+            {"protocolSection": {"identificationModule": {"nctId": "NCT01", "briefTitle": "Money for blood"}, "statusModule": {"overallStatus": "NOT_YET_RECRUITING", "startDateStruct": {"date": "2025-09"}},
+                                 "sponsorCollaboratorsModule": {"leadSponsor": {"name": "A hospital"}}, "descriptionModule": {"briefSummary": "We ask."}, "designModule": {"enrollmentInfo": {"count": 144, "type": "ESTIMATED"}}}, "hasResults": True},
+            {"protocolSection": {"identificationModule": {"nctId": "NCT02"}}}]})
+
     def on_core(self, rest, params):
         if rest == "moved":
             return self.reply("", 302, Location="/files/moved")
@@ -408,6 +414,24 @@ class PapersTest(unittest.TestCase):
         table.write_text("id,title,year,cited_by_count,is_retracted\nW1,One,2001.0,12.0,TRUE\nW2,Two,,,\n")
         rows = self.rows("rank", table, "--columns", "id,year,cited_by_count,is_retracted")
         self.assertEqual([list(row.values()) for row in rows], [["W1", "2001", "12", "True"], ["W2", "", "", "False"]])
+
+    def test_registered_trials(self):
+        first, second = self.rows("search", '"blood donor*" NOT plasma', "--sources", "trials", "--since", "2024", "--known", "nct01", "--columns", "id,title,year,source,type,abstract")
+        self.assertEqual(list(first.values()), ["NCT01", "Money for blood", "2025", "ClinicalTrials.gov, A hospital", "trial not yet recruiting, with results", "144 participants planned. We ask."])
+        self.assertEqual((second["id"], second["type"]), ("NCT02", "trial unknown"))
+        asked = self.asked("trials")[0]["query.term"]
+        self.assertIn('AREA[Condition]"blood donor*"', asked)
+        self.assertRegex(asked, r"NOT \(AREA\[BriefTitle\]plasma .* AND AREA\[StartDate\]RANGE\[2024-01-01, MAX\]$")
+        self.assertIn("2 of 42 read", self.err)
+        self.assertIn("known papers found: 1 of 1", self.err)
+
+    def test_rank_prints_chosen_rows(self):
+        found = self.folder / "found.csv"
+        found.write_text("id,title,doi,abstract\nW1,One,10.1000/X,We ask\nW2,Two,,Nothing\nW3,Three,,\n")
+        rows = self.rows("rank", found, "--only", "w3", "https://doi.org/10.1000/x", "W1", "W9")
+        self.assertEqual([(row["id"], row["abstract"]) for row in rows], [("W3", ""), ("W1", "We ask")])
+        self.assertIn("not in the files: W9", self.err)
+        self.assertEqual(self.server.seen, [])
 
     def test_the_last_mark_counts_under_any_identifier(self):
         found, marks = self.folder / "found.csv", self.folder / "marks.csv"
@@ -858,6 +882,9 @@ class PapersTest(unittest.TestCase):
         xml = ("<article><body><p>Text.</p><table-wrap><caption><p>Table 1</p></caption><table><tr><td>a</td></tr></table><table-wrap-foot><fn><p>* p &lt; 0.05. "
                "N = 412.</p></fn></table-wrap-foot></table-wrap><def-list><def-item><term>ITT</term><def><p>intention to treat</p></def></def-item></def-list></body></article>")
         self.assertEqual(papers.jats(xml), ["Text.", "Table 1", "a", "* p < 0.05. N = 412.", "ITT", "intention to treat"])
+        figure = "<fig><caption><title>Trust by age</title><p>Bars.</p></caption></fig>"
+        xml = f"<article><body><sec><title>Results</title>{figure}<p>More.</p></sec></body><floats-group>{figure}</floats-group></article>"
+        self.assertEqual(papers.jats(xml), ["## Results", "Trust by age", "Bars.", "More.", "## Figures and tables", "Trust by age", "Bars."])
 
     def test_an_empty_result_file_holds_no_papers(self):
         empty = self.folder / "none.csv"
@@ -1864,6 +1891,9 @@ class PapersTest(unittest.TestCase):
         roman = "\n\n".join(f"{number}. {title}\n\n{body}" for number, title in (("I", "Theory of Trust"), ("II", "Our Test"), ("III", "What We Learn")))
         self.assertEqual(sum(line.startswith("## ") for line in papers.text_lines(roman)), 3)
         self.assertEqual([line for line in papers.text_lines("1. One thing\n\n2. Another thing") if line[0] == "#"], [])
+        dense = ["A letter", body, "Methods", body, "References", body]  # as CORE gives some papers
+        for text in ("\n".join(dense), "\n" + "\n".join(dense[:4]) + "\n\f" + "\n".join(dense[4:]) + "\n\f"):
+            self.assertEqual([line for line in papers.text_lines(text) if line[0] == "#"], ["## Methods", "## References"])
 
     # quotes
 
@@ -1880,6 +1910,8 @@ class PapersTest(unittest.TestCase):
                          "a.txt,old people trust their neighbours in all villages\na.txt,we saw that poor women\n")
         rows = self.rows("quotes", table, code=1)
         self.assertEqual([(row["verdict"], row["page"], row["line"]) for row in rows], [("found", "1", "6"), ("missing", "", ""), ("found", "3", "16")])
+        (self.folder / "a.txt").write_text("# Title\n## Methods\nWe asked old people here\n### 2.1 Sample\nold people trust their neighbours in all villages\n")
+        self.assertEqual([row["section"] for row in self.rows("quotes", table, code=1)], ["", "2.1 Sample", ""])
 
     def test_quotes(self):
         (self.folder / "a.txt").write_text("Title\nWe find that 28.5% of the peo-\nple trust others (p < 0.05), but\nthe effect was −0.3.\nA range of 5–2 points.\n\u6587\u5316\u5bf9\u4fe1\u4efb\u3002\n")
@@ -2830,7 +2862,7 @@ class PapersTest(unittest.TestCase):
     def test_replications(self):
         with mock.patch.object(papers, "PREFIXES", 1):
             row, other = self.check("10.1000/good", "10.3386/w1")
-        self.assertEqual(row["replications"], "replication 2015: failed, 10.1000/again; reproduction: robust, https://osf.io/x")
+        self.assertEqual(row["replications"], "replication 2015 of a study in it: failed, 10.1000/again; reproduction of a study in it: robust, https://osf.io/x")
         self.assertEqual((row["verdict"], other["replications"]), ("ok", ""))
         self.assertEqual([len(one) for one in self.server.prefixes], [1, 1])
         self.assertTrue(all(re.fullmatch("[0-9a-f]{3}", one[0]) for one in self.server.prefixes))
