@@ -92,14 +92,15 @@ Not used: the search of MPRA and of EconPapers (`robots.txt` closes both to prog
 
 - A title may differ from the registry in up to a tenth of its letters. So one changed word in a long title can pass: compare the `title` column with your line where it matters.
 - It reads BibTeX, RIS, PubMed exports, CSV files of this skill, Zotero or Scopus, and plain text with one reference in each line, in UTF-8 or the older Windows encoding. For a PDF or Word file, copy the list into a text file first.
-- It compares title, year, first author, volume and first page with the registry. `differs` gives the volume and pages that the registry has. In a plain line it compares no volume, and the first page only when the line gives a range (`67-81`). It does not compare the other authors, the name of the journal (too many short forms) or the last page. When both year and first author differ, it found another work with this title, or the reference is invented: search for the title and the author.
+- It compares title, year, first author, volume and first page with the registry. `differs` gives the volume and pages that the registry has. In a plain line it compares no volume, and the first page only when the line gives a range (`67-81`). It does not compare the other authors, the name of the journal (too many short forms) or the last page. When both year and first author differ, it found another work with this title, or the reference is invented: search for the title and the author. `notices` says when the match is a working paper in place of the cited article, or perhaps a review of the cited book.
+- A reference without volume, pages or journal can be a book. When OpenAlex and Crossref have none that fits, the script asks [Open Library](https://openlibrary.org) for the title and the first author, and accepts the year of any edition. Such a row has no `doi`. Where Open Library has no subtitle, `notices` says so: look for it yourself.
 - `same paper as` in `notices` names entries that lead to one DOI, or to a working paper and its article. Two chapters that carry the DOI of their book are named too.
 - `ok` says that the paper exists as cited. It does not say that the paper supports your statement: see [claims.md](claims.md).
 - DOIs from before about 2002 can hold angle brackets, such as `10.1002/(SICI)1096-987X(199803)19:4<377::AID-JCC1>3.0.CO;2-P`. All commands read them.
 - An R package is found by its CRAN address. For programs and data sets a year after the first release is right, because a citation names the version. Packages that CRAN has archived have no DOI and come out as `not found`.
 - 30 DOIs take about 4 seconds, 200 about 15, 10 arXiv papers 7 to 9, and 40 references without a DOI about 20. A reference that OpenAlex does not have takes 1.5 seconds more, because Crossref answers one search at a time. When a command is stopped, run it again: it goes on from the saved answers.
 - A reference line is compared by its DOI, PMID or PMCID when it has one, else by its title. The arXiv number in a longer line is not compared: a wrong one passes.
-- Without a DOI, a title of fewer than 15 letters (`Bowling alone`) is matched only when the line starts with the authors and holds the right first author and year.
+- Without a DOI, a title of fewer than 15 letters (`Bowling alone`) is matched only when the line starts with the authors and holds the right first author and year, or the volume, first page and year of the record.
 - A retracted paper is also known by the mark in its title (`RETRACTED ARTICLE:`), which does not count as a difference.
 
 ## What `papers cite` writes
@@ -118,9 +119,10 @@ On stderr it names missing fields, years and DOIs that cannot be right, and repe
 
 | Option | Effect |
 |---|---|
-| `--dedupe` | Removes the later of two entries with the same title that share the DOI, the key, or all authors and the year, when no field says something else in both. The first entry gets the fields it lacks. Otherwise both stay, and stderr says so. Names must be written alike: `Card, D.` is not `Card, David` |
+| `--dedupe` | Removes the later of two entries with the same title that share the DOI, the key, or all authors and the year, when no field says something else in both. The first entry gets the fields it lacks. Otherwise both stay, and stderr says so. `Card, D.` and `Card, David` are the same author then, and the full name stays. When each entry has a fuller name than the other, both stay. Entries with a title of fewer than 15 letters go only when they are the same in every field |
 | `--rekey` | Gives keys such as `piwowar2018state`. The text that cites the old keys must change too: stderr lists `old -> new`, also for removed entries |
 | `--sort key`, `year`, `author` or `title` | `--descending` turns the order round. An entry that others name in `crossref` comes after them, because BibTeX needs that |
+| `--protect` | Braces around `{DNA}` and names in titles, by the rules of `papers cite` above. Titles that already hold braces or TeX stay |
 | `--layout` | One field on each line, in one order. An entry with a `%` remark inside stays as it is |
 | `--no-fix` | No repairs |
 

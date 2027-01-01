@@ -101,7 +101,7 @@ python3 scripts/openalex.py list authors --search "Jennifer Doudna" --limit 5
 | Check claims | `papers quotes` | Whether each quote, and each number in its claim, is in the paper, and on which PDF page. With it the agent compares a whole draft with the papers it cites, sentence by sentence |
 | Weigh a claim | the agent, with the commands above | The studies for and against one claim, with their methods and sizes, and the likely reason why they differ |
 | Cite | `papers cite` | BibTeX, RIS, CSL-JSON, or a style such as APA |
-| Tidy a BibTeX file | `papers tidy` | Corrected page ranges, DOIs and lists of names. On request it removes repeated entries, sorts, and gives uniform keys such as `piwowar2018state`. The rest of the file stays as it is, and missing fields are named |
+| Tidy a BibTeX file | `papers tidy` | Corrected page ranges, DOIs and lists of names. On request it removes repeated entries, sorts, gives uniform keys such as `piwowar2018state`, and puts braces around `{DNA}` and names in titles. The rest of the file stays as it is, and missing fields are named |
 | Count | `oa list`, `oa oql` | Publications, citations and open access by author, institution, field or year |
 
 `papers` stands for `scripts/papers.py` and `oa` for `scripts/openalex.py`.
@@ -123,6 +123,7 @@ python3 scripts/openalex.py list authors --search "Jennifer Doudna" --limit 5
 | [CORE](https://core.ac.uk) (Knoth et al., 2023) | Full texts in repositories; needs a free key |
 | [Inciteful](https://incitefulmed.com/academic/) | The citation network around known papers |
 | [FLoRA](https://forrt.org) | Replications and reproductions |
+| [Open Library](https://openlibrary.org) | Books in a reference list that the indexes of papers lack |
 | [Unpaywall](https://unpaywall.org) (Piwowar et al., 2018) | Open copies; used only when you give an email address |
 
 The skill uses only lawful open copies. When it finds none, it gives you a link through your library, or suggests interlibrary loan or a message to the author.
@@ -174,7 +175,7 @@ flowchart TD
 
 **Reading.** `full_text()` takes the best copy first: XML from PubMed Central, then arXiv, then bioRxiv or medRxiv, then an open PDF. Texts in CORE and the copies that Semantic Scholar knows come after these.
 
-**Checking.** `check()` looks up each DOI in the registry and compares title, first author, year, volume and first page. When volume or page differs, it names what the registry has. A reference without a DOI is searched by title in OpenAlex and then in Crossref. The verdict `unknown` means that a source did not answer. It is kept apart from `not found`, because a failed lookup does not show that a paper was invented.
+**Checking.** `check()` looks up each DOI in the registry and compares title, first author, year, volume and first page. When volume or page differs, it names what the registry has. A reference without a DOI is searched by title in OpenAlex and then in Crossref, and what can be a book also in Open Library. The verdict `unknown` means that a source did not answer. It is kept apart from `not found`, because a failed lookup does not show that a paper was invented.
 
 **Tidying.** `tidy()` asks no service and changes your file only when `--out` names it. It takes two entries as one paper when they share the title and the DOI, the key, or all authors and the year, and when no field disagrees. The entry that stays gets the fields it lacks. All other repeated entries stay and are named.
 
@@ -194,6 +195,7 @@ flowchart TD
 The parts were tested against published reviews and labelled data. The main results:
 
 - **Checking references.** All 25 real references passed, with and without a DOI. All 25 with a wrong year and all 25 with a wrong first author were flagged. Of 25 references with a half-invented title, 23 were flagged. The other two lines also held the right title. Of references with a forged volume, all 197 were named, and of those with a forged first page 218 of 233.
+- **Books.** Of 20 well-known books without a DOI, 18 were confirmed. All 8 with a wrong first author were flagged, and none of 8 invented books passed.
 - **Few wrong alarms.** 776 of 777 random Crossref records agreed with their own entry in BibTeX and in two plain lines. The exception was a correction notice whose title holds the DOI of another paper.
 - **Retracted papers without a DOI.** 23 of 25 were named as retracted.
 - **What reviewers expect.** From 24 articles, 10 references each were hidden. The first 20 rows of `oa expected` held 22% of them, so judge the list and do not take it as complete.

@@ -238,6 +238,10 @@ class Sources(BaseHTTPRequestHandler):
             return self.reply({"message": {"items": self.server.lines or list(REGISTRY.values())[:1]}})
         self.reply({"message": REGISTRY[rest]}) if rest in REGISTRY else self.reply("Resource not found.", 404)
 
+    def on_openlibrary(self, rest, params):
+        found = [book for book in self.server.books if params["author"].lower() in " ".join(book["author_name"]).lower()]
+        self.reply({"numFound": len(found), "docs": found})
+
     def on_openaire(self, rest, params):
         if "mainTitle" in params:
             return self.reply({"header": {"numFound": self.server.many or len(self.server.packages)}, "results": self.server.packages})
@@ -329,6 +333,7 @@ class PapersTest(unittest.TestCase):
         self.server.network, self.server.pulled = [], []
         self.server.batches, self.server.times, self.server.packages, self.server.prefixes, self.server.namesakes = [], [], [], [], []
         self.server.lines, self.server.tools, self.server.busy, self.server.titled, self.server.common = [], [], [], [], ""
+        self.server.books = []
         self.server.articles, self.server.many, self.server.report, self.server.untyped, self.server.versions = {}, 0, "", 0, []
         self.server.results = [work(1, TITLE, "10.1000/a", ids={"pmid": "https://pubmed.ncbi.nlm.nih.gov/11"})]
         threading.Thread(target=self.server.serve_forever, args=(0.01,), daemon=True).start()
@@ -377,8 +382,8 @@ class PapersTest(unittest.TestCase):
                     f"{chapter and f'<ArticleTitle>{chapter}</ArticleTitle>'}<Abstract><AbstractText>We ask.</AbstractText></Abstract>"
                     "<PublicationType>Review</PublicationType></BookDocument></PubmedBookArticle>")
         answer = f"<PubmedArticleSet>{book(21, 'A report')}{pubmed(11, TITLE)}{book(22, 'A book', 'A chapter')}</PubmedArticleSet>"
-        with mock.patch.object(papers, "fetch", lambda *_: answer.encode()), mock.patch.object(
-                papers, "fetch_json", lambda *_: {"esearchresult": {"count": "3", "idlist": ["21", "11", "22"]}}):
+        with mock.patch.object(Sources, "on_pubmed", lambda self, rest, _: self.reply(
+                {"esearchresult": {"count": "3", "idlist": ["21", "11", "22"]}} if "esearch" in rest else answer)):
             rows = papers.from_pubmed(openalex.Run(False), "trust", None, None, None, 9)[2]
         self.assertEqual([row["title"] for row in rows], ["A report", TITLE, "A chapter"])
         self.assertEqual([rows[0][name] for name in ("year", "authors", "source", "type", "doi", "pmid", "abstract")],
@@ -738,6 +743,243 @@ class PapersTest(unittest.TestCase):
         (self.folder / "a.txt").write_text("we asked 128 people in all")
         marks.write_text("file,quote\na.txt,asked 128 people in all\n", encoding="utf-8-sig")
         self.assertEqual(self.rows("quotes", marks)[0]["verdict"], "found")
+
+    # second round of 2027-01-01: what a trial and a review found
+
+    def test_a_failure_in_a_good_answer_is_not_saved(self):
+        good = Sources.on_pubmed
+        bad = {"pubmed": {"esearchresult": {"ERROR": "Search Backend failed"}}, "eric": "<html>Are you human?</html>", "arxiv": "<html>busy",
+               "europepmc": {"errMsg": "down"}, "core": {"message": "down"}, "inspire": {"message": "down"}}
+        for source, answer in bad.items():
+            with self.subTest(source), mock.patch.dict(os.environ, {"CORE_API_KEY": "k"}):
+                with mock.patch.object(Sources, "on_" + source, lambda self, *_: self.reply(answer)):
+                    self.rows("search", "trust", "--sources", source, code=1)
+                self.assertIn(f"NOT SEARCHED {source}", self.err)
+                self.assertTrue(self.run_cli("search", "trust", "--sources", source)[1].count("\n") or "0 rows" in self.err, self.err)
+                self.assertNotIn("NOT SEARCHED", self.err)
+        self.assertIs(Sources.on_pubmed, good)
+
+    def test_a_doi_in_markdown(self):
+        for text in ("[https://doi.org/10.1038/nature12373](https://doi.org/10.1038/nature12373)", "**10.1038/nature12373**", "`10.1038/nature12373`.",
+                     "[10.1038/nature12373](https://doi.org/10.1038/nature12373)"):
+            self.assertEqual(papers.bare_doi(text), "10.1038/nature12373", text)
+        self.assertEqual(papers.bare_doi("10.1007/s10797-019-09565-6.pdf"), "10.1007/s10797-019-09565-6")
+
+    def test_ranges_of_percentages(self):
+        for text, numbers in (("between 10%\u201315% of adults", {10, 15}), ("(95% CI 0.2%-0.5%)", {95, 0.2, 0.5}), ("fell by -5 %, (\u22120.3)", {-5, -0.3})):
+            self.assertEqual(set(papers.figures(text)), numbers, text)
+
+    def test_titles_with_more_or_less_of_the_subtitle(self):
+        known = papers.facts(crossref("10.1000/x", "Judgment under Uncertainty: Heuristics and Biases", subtitle=["Biases in judgments reveal some heuristics."],
+                                      issued={"date-parts": [[1974]]}, author=[{"family": "Tversky"}]))
+        line = "Tversky, A., & Kahneman, D. (1974). Judgment under uncertainty: Heuristics and biases. Science, 185(4157), 1124-1131."
+        self.assertEqual(papers.compare({"raw": line}, known), [])
+        self.assertIn("reveal some", known["full"])
+        short = papers.facts(crossref("10.1000/y", "Bowling Alone: America's Declining Social Capital"))
+        self.assertEqual(papers.compare({"title": "Bowling Alone"}, short), [])
+        self.assertEqual(papers.compare({"title": "Trust: Evidence from Italy"}, papers.facts(crossref("10.1000/z", "Trust"))), ["title"])
+        self.assertEqual(papers.compare({"title": "Bowling Together"}, short), ["title"])
+        self.assertEqual(papers.compare({"title": "Bowling alone: A reply"}, short), ["title"])
+
+    def test_the_record_with_the_volume_and_page_of_the_reference(self):
+        title = "Judgment under uncertainty: Heuristics and biases"
+        draft = crossref("10.1037/e301492005-001", title, type="dataset", issued={"date-parts": [[1973]]})
+        article = crossref("10.1126/science.185.4157.1124", title, volume="185", page="1124-1131", issued={"date-parts": [[1974]]})
+        self.server.lines = [draft, article]
+        bib = self.folder / "t.bib"
+        bib.write_text(f"@article{{t, author={{Berg, Joyce}}, title={{{title}}}, journal={{Science}}, volume={{185}}, year={{1999}}}}")
+        line = f"Berg, J. (1981). {title}. Science, 185(4157), 1124-1131."
+        for given in (bib, line):
+            row, = self.rows("check", given, code=1)
+            self.assertEqual((row["differs"], row["doi"]), ("year", "10.1126/science.185.4157.1124"))
+
+    def test_notes_of_a_table_are_kept(self):
+        xml = ("<article><body><p>Text.</p><table-wrap><caption><p>Table 1</p></caption><table><tr><td>a</td></tr></table><table-wrap-foot><fn><p>* p &lt; 0.05. "
+               "N = 412.</p></fn></table-wrap-foot></table-wrap><def-list><def-item><term>ITT</term><def><p>intention to treat</p></def></def-item></def-list></body></article>")
+        self.assertEqual(papers.jats(xml), ["Text.", "Table 1", "a", "* p < 0.05. N = 412.", "ITT", "intention to treat"])
+
+    def test_an_empty_result_file_holds_no_papers(self):
+        empty = self.folder / "none.csv"
+        empty.write_text("")
+        found, _ = self.screening()
+        self.assertEqual(self.ranked(found, empty), self.ranked(found))
+        self.assertEqual(len(self.rows("search", "trust", "--sources", "s2", "--exclude", empty)), 1)
+        self.rows("quotes", empty, code=1)
+
+    def test_an_address_with_a_space(self):
+        papers.fetch(openalex.Run(True), f"{self.base}/files/a b\u00e9%20c.pdf?x=1&y=%2F")
+        self.assertEqual(self.server.seen[-1][:2], ("/files/a b\u00e9 c.pdf", {"x": "1", "y": "/"}))
+
+    def test_tidy_leaves_a_field_without_a_value(self):
+        bib = self.folder / "x.bib"
+        bib.write_text("@article{a, title={X y z}, author={A B}, pages = , year=2001}\n")
+        self.assertIn("pages = ,", self.run_cli("tidy", bib)[1])
+
+    def test_the_placeholder_for_no_author(self):
+        record = crossref("10.1000/na", author=[{"name": "&NA;", "sequence": "first"}])
+        with mock.patch.dict(REGISTRY, {"10.1000/na": record}):
+            self.assertNotIn("NA", self.run_cli("cite", "10.1000/na")[1].replace("10.1000/na", ""))
+        self.assertEqual(papers.compare({"author": "Li, Bo"}, papers.facts(record)), [])
+
+    def test_no_empty_date_for_pandoc(self):
+        with mock.patch.dict(REGISTRY, {"10.1000/undated": crossref("10.1000/undated", issued={"date-parts": [[None]]})}):
+            self.assertNotIn("issued", json.loads(self.run_cli("cite", "10.1000/undated", "--style", "csl")[1])[0])
+
+    def test_books_come_from_open_library(self):
+        self.server.books = [{"title": "Nudge", "subtitle": "Improving Decisions About Health", "author_name": ["Richard H. Thaler", "Cass R. Sunstein"], "first_publish_year": 2007, "publish_year": [2008, 2009]}]
+        self.server.lines = [crossref("10.1000/review", "Nudge: Improving decisions about health", author=[{"family": "Adkisson"}], issued={"date-parts": [[2008]]})]
+        line = "Thaler, R. H., & Sunstein, C. R. (2008). Nudge: Improving decisions about health (2nd ed.). New Haven, CT: Yale University Press."
+        row, = self.rows("check", line)
+        self.assertEqual([row[name] for name in ("verdict", "doi", "title", "year", "author")], ["ok", "", "Nudge: Improving Decisions About Health", "2008", "Thaler"])
+        bib = self.folder / "b.bib"
+        bib.write_text("@book{n, author={Thaler, Richard H. and Sunstein, Cass R.}, title={Nudge: Improving decisions about health}, publisher={Yale}, year={2009}}")
+        self.assertEqual(self.rows("check", bib)[0]["verdict"], "ok")
+        row, = self.rows("check", line.replace("2008", "1950"), code=1)
+        self.assertEqual(row["differs"], "year")
+        fake = "Thaler, R. H. (2008). Nudge: How supermarkets fool the shoppers. Yale University Press."
+        self.assertEqual(self.rows("check", fake, code=1)[0]["differs"], "title")
+        del self.server.books[0]["subtitle"]
+        row, = self.rows("check", fake, "--fresh", code=1)
+        self.assertEqual((row["verdict"], row["notices"]), ("ok", "Open Library has the main title only: look for the subtitle"))
+        self.server.broken = {"/openalex": 503, "/crossref": 503}  # only a book that fits can answer for the indexes
+        self.assertEqual([self.rows("check", line.replace("2008", year), "--fresh", code=1)[0]["verdict"] for year in ("2008", "1950")], ["ok", "unknown"])
+        self.server.broken, self.server.lines = {"/openlibrary": 503}, [crossref("10.1000/r", "Nudge: Improving decisions about health", author=[{"family": "Thaler"}])]
+        self.assertEqual(self.rows("check", line, "--fresh", code=1)[0]["differs"], "year")
+        self.server.broken, self.server.lines = {}, []
+        for wrong in (line.replace("Nudge", "Push"), line.replace("Thaler", "Hartwell")):
+            with mock.patch.object(Sources, "on_crossref", lambda self, *_: self.reply({"message": {"items": []}})):
+                self.assertEqual(self.rows("check", wrong, "--fresh", code=1)[0]["verdict"], "not found")
+        asked = len(self.asked("openlibrary"))
+        self.rows("check", "Hartwell, Q. (2008). Trust in many villages of the high Alps. Journal of Trust, 12(3), 45-67.", code=1)
+        self.assertEqual(len(self.asked("openlibrary")), asked)  # an article is no book
+
+    def test_an_edition_is_no_part_of_the_title(self):
+        for more, kept in (("(2nd ed.)", ""), ("(Third edition, Vol. 1)", ""), ("(fifth grade education in Norway)", " (fifth grade education in Norway)")):
+            self.assertEqual(papers.title_parts({"title": f"Class size and income {more}"}), ["Class size and income" + kept])
+
+    def test_open_library_does_not_answer(self):
+        self.server.broken = {"/openlibrary": 500}
+        with mock.patch.object(Sources, "on_crossref", lambda self, *_: self.reply({"message": {"items": []}})):
+            row, = self.rows("check", "Thaler, R. H. (2008). Nudge: Improving decisions about health. Yale University Press.", code=1)
+        self.assertEqual(row["verdict"], "unknown")
+
+    def test_a_match_that_is_a_review_or_a_working_paper(self):
+        self.server.lines = [crossref("10.1000/review", "Nudge: Improving decisions about health", author=[{"family": "Adkisson"}])]
+        row, = self.rows("check", "Thaler, R. H. (2019). Nudge: Improving decisions about health. Yale University Press.", code=1)
+        self.assertEqual((row["differs"], row["notices"]), ("first author", "perhaps a review of the cited book"))
+        self.server.lines[0]["type"] = "book"
+        row, = self.rows("check", "Thaler, R. H. (2019). Nudge: Improving decisions about health. Yale University Press.", "--fresh", code=1)
+        self.assertEqual((row["differs"], row["notices"]), ("first author", ""))
+        self.server.lines = [crossref("10.3386/w4509", "Minimum wages and employment in fast food", type="report")]
+        line = "Berg, J. (2021). Minimum wages and employment in fast food. American Economic Review, 84(4), 772-793."
+        row, = self.rows("check", line, code=1)
+        self.assertEqual((row["differs"], row["notices"]), ("year", "the match is a working paper, not the cited article"))
+
+    def test_a_short_title_at_the_cited_place(self):
+        self.server.lines = [crossref("10.1023/a", "Random Forests", author=[{"family": "Breiman"}], volume="45", page="5-32", issued={"date-parts": [[2001]]})]
+        row, = self.rows("check", "Cutler, A. (2001). Random forests. Machine Learning, 45(1), 5-32.", code=1)
+        self.assertEqual((row["verdict"], row["differs"], row["author"]), ("differs", "first author", "Breiman"))
+        row, = self.rows("check", "Cutler, A. (2001). Random forests. Machine Learning, 46(1), 5-32.", code=1)
+        self.assertEqual(row["verdict"], "not found")
+
+    def test_letter_salad_is_no_text(self):
+        salad = "nzlA issut)I SHHM gnbftoW isqs nsibliilD iodsd aBout " * 60
+        good = "We asked many people who live in small villages, and some students with a PhD, how they write. " * 60
+        self.assertEqual([bool(papers.legible(text.splitlines())) for text in (salad, good, "nzlA short")], [False, True, True])
+        with mock.patch.object(papers.subprocess, "run", lambda *_, **__: mock.Mock(returncode=0, stdout=salad.encode())), \
+                mock.patch.object(papers.shutil, "which", lambda _: "yes"):
+            own = self.folder / "scan.pdf"
+            own.write_bytes(b"%PDF")
+            row, = self.rows("read", own, "--folder", self.folder / "out")
+            self.assertEqual(row["status"], "nothing")
+            self.assertIn("probably a scan", row["note"])
+            self.server.works["10.1000/s"] = {**work(9, TITLE, "10.1000/s"), "best_oa_location": {"is_oa": True, "pdf_url": f"{self.base}/files/paper.pdf"}}
+            row, = self.rows("read", "10.1000/s", "--folder", self.folder / "out")
+            self.assertEqual(row["status"], "nothing")
+            self.assertIn("10.1000_s.pdf", row["note"])
+
+    def test_the_text_of_an_earlier_version(self):
+        self.server.works["10.1000/s"] = {**work(9, TITLE, "10.1000/s"), "type": "article", "locations": [
+            {"is_oa": True, "version": "submittedVersion", "pdf_url": f"{self.base}/files/paper.pdf"}]}
+        with mock.patch.object(papers, "pdf_lines", lambda _: ["We asked."] * 200):
+            row, = self.rows("read", "10.1000/s", "--folder", self.folder / "out")
+            self.assertIn("perhaps an earlier version", row["note"])
+            with mock.patch.object(papers, "pdf_lines", lambda _: ["We asked."]):
+                note = self.rows("read", "10.1000/s", "--folder", self.folder / "out")[0]["note"]
+            self.assertTrue("very little text" in note and "earlier version" in note, note)
+            self.server.works["10.1000/s"]["locations"][0]["version"] = "publishedVersion"
+            self.assertEqual(self.rows("read", "10.1000/s", "--folder", self.folder / "out", "--fresh")[0]["note"], "")
+
+    def test_tidy_joins_entries_that_say_the_same(self):
+        def left(*entries):
+            bib = self.folder / "d.bib"
+            bib.write_text("\n".join(f"@article{{{name}, author={{{author}}}, title={{{title}}}, journal={{{journal}}}, year={{1979}}}}" for name, author, title, journal in entries))
+            return self.run_cli("tidy", bib, "--dedupe")[1]
+
+        short = "Prospect theory"[:14]
+        self.assertEqual(left(("a", "Kahneman, Daniel", short, "J"), ("b", "Kahneman, Daniel", short, "J")).count("@"), 1)
+        self.assertEqual(left(("a", "Kahneman, Daniel", short, "J"), ("b", "Kahneman, D.", short, "J")).count("@"), 2)
+        text = left(("a", "Kahneman, D. and Tversky, A", TITLE, "J"), ("b", "Daniel Kahneman and Tversky, Amos", TITLE, "J"))
+        self.assertEqual(text.count("@"), 1)
+        self.assertIn("Daniel Kahneman and Tversky, Amos", text)
+        self.assertIn("Ben", left(("a", "Sch\u00f6lkopf, Ben", TITLE, "J"), ("b", 'Sch{\\"o}lkopf, B.', TITLE, "J")))
+        self.assertEqual(left(("a", "Krueger, AB", TITLE, "J"), ("b", "Krueger, Alan B.", TITLE, "J")).count("@"), 1)
+        for one, two in (("Li, Xia", "Li, Xiaoming"), ("Smith", "Smith, Kate"), ("Card, David and Krueger, A. B.", "Card, D. and Krueger, Alan")):
+            self.assertEqual(left(("a", one, TITLE, "J"), ("b", two, TITLE, "J")).count("@"), 2, one)
+        for other in ("Kahneman, Eva and Tversky, A", "Kahneman, D.", "Kahneman, D. and Li, A"):
+            self.assertEqual(left(("a", "Kahneman, Daniel and Tversky, Amos", TITLE, "J"), ("b", other, TITLE, "J")).count("@"), 2, other)
+        self.assertEqual(left(("k", "Kahneman, D.", TITLE, "J"), ("k", "Kahneman, Daniel", TITLE, "J")).count("@"), 1)
+        self.assertNotIn("another author", self.err)
+
+    def test_tidy_protects_capitals(self):
+        bib = self.folder / "p.bib"
+        bib.write_text("@misc{a, title={Mapping DNA in Germany with care and time}, year={2001}}\n@misc{b, title={The {EU} and DNA}, year={2001}}\n")
+        text = self.run_cli("tidy", bib, "--protect", "--out", self.folder / "q.bib") and (self.folder / "q.bib").read_text()
+        self.assertIn("{Mapping {DNA} in {Germany} with care and time}", text)
+        self.assertIn("{The {EU} and DNA}", text)
+        self.run_cli("tidy", self.folder / "q.bib", "--protect", "--out", self.folder / "r.bib")
+        self.assertEqual((self.folder / "r.bib").read_text(), text)
+        self.assertEqual(papers.shielded("The fall of Mu\u0308nchen and what it did to people in small villages"), "The fall of {M\u00fcnchen} and what it did to people in small villages")
+        self.assertIn("with DNA", self.run_cli("tidy", bib)[1].replace("Mapping DNA", "with DNA"))
+
+    def test_holes_in_a_styled_citation(self):
+        text = "Card, D. (1993). Minimum Wages (, Ed.). NBER. Pinheiro, J. (1999). nlme [Data set]. In (Editor), CRAN: Packages."
+        with mock.patch.object(Sources, "on_doi", lambda self, *_: self.reply(text)):
+            self.assertEqual(self.run_cli("cite", "10.1000/good", "--style", "apa")[1],
+                             "Card, D. (1993). Minimum Wages. NBER. Pinheiro, J. (1999). nlme [Data set]. In CRAN: Packages.\n")
+
+    def test_the_number_of_an_nber_paper(self):
+        self.assertIn("number={w1}", self.run_cli("cite", "10.3386/w1")[1])
+        self.assertIn("IS  - w1", self.run_cli("cite", "10.3386/w1", "--style", "ris")[1])
+
+    def test_papers_that_semantic_scholar_has_without_a_doi(self):
+        row = papers.s2_row({"title": TITLE, "externalIds": {"MAG": "77", "CorpusId": 1}})
+        self.assertEqual(papers.merge([("s2", [row])])[0]["id"], "W77")
+        two = papers.merge([("openalex", [{"id": "W77", "title": "Bowling alone", "year": 1995}]), ("s2", [{**row, "title": "Bowling alone", "year": 2000}])])
+        self.assertEqual([(one["id"], one["found_in"]) for one in two], [("W77", "openalex+s2")])
+        self.assertNotIn("id", papers.s2_row({"title": TITLE, "externalIds": {"MAG": "77", "DOI": "10.1000/a"}}))
+
+    def test_a_seed_under_another_doi(self):
+        answers, match = Sources.on_s2, {"paperId": "s1", "title": TITLE.upper(), "authors": [{"name": "J. Berg"}]}
+
+        def on_s2(handler, rest, params):
+            if rest == "paper/search/match":
+                return handler.reply({"data": [match]})
+            if rest == "paper/batch" and handler.body["ids"] == ["DOI:10.1000/good"]:
+                return handler.reply({"error": "none"}, 400)
+            return answers(handler, rest, params)
+
+        with mock.patch.object(Sources, "on_s2", on_s2):
+            self.assertIn("10.1000/c1", [row["id"] for row in self.rows("similar", "10.1000/good")])
+            self.assertIn(["s1"], self.server.batches)
+            self.assertNotIn("not in Semantic Scholar", self.err)
+            match["authors"] = [{"name": "Bo Li"}]
+            self.rows("similar", "10.1000/good", "--fresh", code=1)
+
+    def test_findings_are_no_error(self):
+        self.rows("check", "10.1000/pulled", code=1)
+        self.assertIn("LOOK: 1 of 1: ", self.err)
+        self.assertNotIn("ERROR", self.err)
 
     # similar
 
@@ -1151,7 +1393,7 @@ class PapersTest(unittest.TestCase):
         self.assertEqual(rows["draft"]["published_version"], "10.1000/pulled")
         self.assertIn("published version: retraction", rows["draft"]["notices"])
         self.assertEqual(rows["found"]["doi"], "10.1000/good")
-        self.assertIn("look at 6 of 7: good | wrong | pulled | draft | fake | found", self.err)
+        self.assertIn("LOOK: 6 of 7: good | wrong | pulled | draft | fake | found", self.err)
 
     def test_a_title_is_looked_up_without_a_question_to_crossref(self):
         self.server.lines = [crossref("10.1000/x", "Another paper about the money of the world")]
@@ -1436,7 +1678,7 @@ class PapersTest(unittest.TestCase):
         self.assertEqual((notices["a"], notices["b"], notices["alone"], notices["part"]), ("same paper as b, typo", "same paper as a, typo", "", ""))
         self.assertIn("same paper as article", notices["draft"])
         self.assertIn("same paper as draft", notices["article"])
-        self.assertIn("look at 6 of 7", self.err)
+        self.assertIn("LOOK: 6 of 7", self.err)
         for row in self.verdicts("nonsense words", "other words").values():  # two without a DOI are not one paper
             self.assertNotIn("same paper", row["notices"])
 

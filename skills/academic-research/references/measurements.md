@@ -150,6 +150,9 @@ Both alarms are mistakes in the published lists. Names of journals are not compa
 - 777 random Crossref records (articles, proceedings, chapters, books, preprints), each compared with its own BibTeX entry from `papers cite` and with two plain lines: no wrong alarm, except for the two lines of one correction notice whose title holds the DOI of the corrected paper. The script takes the first DOI of a line. Of 1,548 lines with the first author of another record, 1 passed; 38 passed when a short name such as Li could stand inside another word.
 - Replications: 14 of the references of 40 reviews had an entry, in 10 of the reviews.
 - Data: a title search found one for 28 of 40 articles in AER, ReStud, AJPS, APSR and REStat.
+- Books, 2027-01-01: 20 well-known books as plain lines. 10 were `ok` before the script asked Open Library, 18 now; the others matched a review or another edition, or nothing. With a wrong first author 8 of 8 are still flagged, and 7 of 8 invented books are `not found`, 1 `differs`, as before.
+- Of 240 much cited papers in six journals of economics, psychology and sociology, Semantic Scholar did not know 55 by their DOI. `papers similar` now looks for a lost seed by title and first author, which found 7 of 16.
+- Letter salad from bad scans: in two NBER papers 19% and 37% of the words hold a capital behind a small letter, in 188 other PDF files at most 4%. `papers read` refuses a text above 10%.
 - `papers check` and `search --add` read 10,684 entries in 137 BibTeX files. The reader lost no entry. In 42 files it now reads values that it cut or left as a short name before: text joined with `#`, and names that `@string` defines.
 
 ## Seconds for ten papers of a review
