@@ -180,3 +180,13 @@ On 2027-01-01 two agents of the same model answered "Do financial education prog
 | Calls of tools | 17 | 30 |
 
 Without the skill the answer had two newer articles, of 2023 and 2025. With it, one of these stood as its working paper of 2022, and `papers read` gave a wrong text, which the agent noticed. The quick way now has a search for the last three years, `papers check` knows the working papers of the World Bank, the IMF and the Fed, and `papers read` notes a text that holds neither title nor author at its start. Of 35 right-looking texts it noted one, the contents of another book. This is one question, so it shows weak places and not which way is better.
+
+Three more tasks on the same day, each by one agent with the skill, again without OpenAlex budget:
+
+| Task | Tokens | Seconds | Result |
+|---|---|---|---|
+| Check a draft with six planted errors | 96,000 | 125 | Found all six: wrong numbers, a wrong claim, a retracted paper, an invented one |
+| Large language models that screen abstracts, a page | 98,000 | 143 | 11 references from 2025 and 2026 |
+| Decline of the Hanseatic League, a page | 124,000 | 191 | 10 references, 7 of them books |
+
+In the draft, `papers check` could only say `unknown` for the invented paper. It now asks Semantic Scholar when OpenAlex is silent: of 20 references from Crossref, 2 stayed `unknown`, not 11.

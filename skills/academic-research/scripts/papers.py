@@ -411,8 +411,10 @@ def translate(query, term=str, negation="NOT"):
     """Write the query for one source: `term` marks each word or phrase, and side by side means AND."""
     out = []
     for token in TOKEN.findall(query):
-        if token in ("and", "or", "not"):
-            raise Fail("write AND, OR and NOT in capital letters")
+        if token == "and":
+            continue  # side by side means AND too
+        if token in ("or", "not"):
+            raise Fail("write OR and NOT in capital letters, or a title in quotation marks")
         if token == "NOT" and out[-1:] == ["AND"]:
             out.pop()
         if token not in ("AND", "OR", "NOT", ")") and out and out[-1] not in ("AND", "OR", negation, "("):
@@ -1085,15 +1087,26 @@ def s2_name(paper):
     return ((paper.get("externalIds") or {}).get("DOI") or paper.get("paperId") or "").lower()
 
 
+def s2_match(run, title, fields):
+    """The paper with the nearest title, or None."""
+    try:
+        return first(fetch_json(run, "s2", "/paper/search/match", {"query": title, "fields": fields}, needs="data")["data"]) or None
+    except Fail as problem:
+        if absent(problem):
+            return None
+        raise
+
+
 def s2_by_title(run, dois):
     """{DOI: number in Semantic Scholar}. It holds many much cited articles under the DOI of a working paper, or without any."""
     def number(record):
         wanted = crossref_row(record)
         try:
-            paper = fetch_json(run, "s2", "/paper/search/match", {"query": wanted["title"], "fields": "title,authors"})["data"][0]
+            paper = s2_match(run, wanted["title"], "title,authors")
         except Fail as problem:
-            if not absent(problem):
-                run.warn(f"Semantic Scholar gave no answer for {wanted['title']}: {problem}")
+            run.warn(f"Semantic Scholar gave no answer for {wanted['title']}: {problem}")
+            return None
+        if not paper:
             return None
         names = " ".join(author.get("name") or "" for author in paper.get("authors") or [])
         first = surname(wanted["authors"])
@@ -1676,8 +1689,27 @@ def text_lines(text):
         kept = [line for n, line in enumerate(page) if not any(often[form] > 2 for form in edge.get(n, ()))]
         if any(kept):
             lines += (["", f"[page {number}]", ""] if len(pages) > 1 else []) + kept
+    lines = without_line_numbers(lines)
     marks = headings(lines)
     return [marks.get(n, "") + line for n, line in enumerate(lines) if line]
+
+
+def without_line_numbers(lines):
+    """A manuscript can number its lines, through the whole text or anew on each page. The numbers would stand inside each quote."""
+    waiting, runs = {}, []  # waiting: {next number: places of the run so far}
+    for n, line in enumerate(lines):
+        if re.fullmatch(r"\d{1,4}", line):
+            number = int(line)
+            run = next((waiting.pop(number - gap) for gap in range(3) if number - gap in waiting), None)
+            if run is None and number <= 3:  # the first ones can be gone with the header of the page
+                runs.append(run := [])
+            if run is not None:
+                run.append(n)
+                waiting[number + 1] = run
+    drop = {n for run in runs if len(run) >= 15 for n in run}
+    if len(drop) < 60 or len(drop) < 0.2 * sum(map(bool, lines)) or min(drop) > len(lines) / 4 or max(drop) < len(lines) / 2:
+        return lines  # the ranks of a table stand in one place; the references of a manuscript often have no line numbers
+    return [line for n, line in enumerate(lines) if n not in drop]
 
 
 def headings(lines):
@@ -1740,12 +1772,16 @@ def pdf_lines(file):
     return legible(text_lines(done.stdout.decode("utf-8", "replace")))
 
 
-def core_text(run, link):
+def core_text(run, link, paper):
     """The text in CORE's record of a file. The file itself is behind a page that tests for people, also through its interface."""
     record = fetch_json(run, "core", f"/outputs/{CORE_FILE.match(link)[1]}") if secret("core") else {}
-    if lines := text_lines(record.get("fullText")):
-        return lines
-    raise Fail("core.ac.uk refuses programs", 403)
+    lines = text_lines(record.get("fullText"))
+    if not lines:
+        raise Fail("core.ac.uk refuses programs", 403)
+    if other_document(paper, lines):
+        paper["strange"] = link
+        return []
+    return lines
 
 
 def look_up(run, ids, troubles):
@@ -1832,7 +1868,7 @@ def full_text(run, paper, folder, name, troubles):
 
     def from_pdf(link):
         if CORE_FILE.match(link):
-            return core_text(run, link)
+            return core_text(run, link, paper)
         raw = fetch(run, link, tries=2, timeout=20)  # one of many hosts; a slow one must not hold the rest
         if b"%PDF" not in raw[:1024]:
             return []  # a landing page
@@ -1841,6 +1877,10 @@ def full_text(run, paper, folder, name, troubles):
         lines = pdf_lines(file)
         if lines == []:
             paper["scan"] = paper.get("scan") or str(file)
+        elif lines and other_document(paper, lines):
+            file.unlink()
+            paper["strange"] = link
+            return []
         elif link in paper.get("earlier", ()):
             paper["text_note"] = "perhaps an earlier version than the article: compare the numbers"
         return lines
@@ -1890,9 +1930,9 @@ def add_s2_texts(run, found, folder):
             one["paper"][name] = one["paper"].get(name) or row.get(name)
         link = row.get("oa_url") or ""
         if link and "doi.org/" not in link:
-            part = {"links": [link], "scan": one["paper"].get("scan")}
+            part = {"links": [link], **{name: one["paper"].get(name) for name in ("scan", "title", "authors")}}
             one["route"], one["lines"] = full_text(run, part, folder, one["name"], one["troubles"])
-            for note in ("by_hand", "scan"):
+            for note in ("by_hand", "scan", "strange"):
                 if part.get(note):
                     one["paper"].setdefault(note, part[note])
 
@@ -1925,11 +1965,15 @@ def add_core_texts(run, found):
     works = [work for group in openalex.chunks(missing, CORE_TEXTS) for work in ask(group)]
     for one in missing:
         mine = [work for work in works if bare_doi(work.get("doi")) == one["paper"]["doi"]]
-        if lines := next(filter(None, (text_lines(work.get("fullText")) for work in mine)), []):
-            one.update(route="CORE", lines=lines)
+        texts = [(work, lines) for work in mine if (lines := text_lines(work.get("fullText")))]
+        if right := next((lines for _, lines in texts if not other_document(one["paper"], lines)), None):
+            one.update(route="CORE", lines=right)
+        elif texts:
+            one["paper"]["strange"] = texts[0][0].get("downloadUrl") or "core.ac.uk"
         elif link := next((work["downloadUrl"] for work in mine if CORE_FILE.match(work.get("downloadUrl") or "")), ""):
             try:
-                one.update(route="CORE", lines=core_text(run, link))
+                if lines := core_text(run, link, one["paper"]):
+                    one.update(route="CORE", lines=lines)
             except Fail as problem:
                 if refused(problem) or absent(problem):
                     one["paper"].setdefault("by_hand", link)
@@ -2005,8 +2049,6 @@ def read(run, args):
         words = sum(len(line.split()) for line in lines)
         if lines and words < 300:
             row["note"] = "very little text: probably a scan or a cover page"
-        if lines and (route or "").startswith(("PDF", "CORE")) and other_document(paper, lines):
-            row["note"] = "; ".join(filter(None, [row["note"], "title and authors are not at the start of this text: perhaps another document, look before you use it"]))
         if lines and paper.get("text_note"):
             row["note"] = "; ".join(filter(None, [row["note"], paper["text_note"]]))
         if lines and paper.get("other_version") and route == "PMC":
@@ -2015,6 +2057,7 @@ def read(run, args):
             earlier = paper.get("working_paper") or ""
             row["note"] = "; ".join(filter(None, [
                 (scan := pdf if route == "own file" else paper.get("scan")) and f"no readable text in {scan}, probably a scan: look at its pages, or run OCR first",
+                paper.get("strange") and f"a copy was left out, neither title nor author is at its start: {paper['strange']}",
                 paper.get("by_hand") and f"an open copy refuses programs, open it by hand: {paper['by_hand']}",
                 earlier and ("an earlier version, often free: https://doi.org/" if earlier.startswith("10.2139/")  # SSRN refuses programs
                              else "an earlier version: papers read ") + earlier]))
@@ -2029,7 +2072,7 @@ def read(run, args):
             file = folder / f"{name}.txt"
             file.write_text("\n".join(text) + "\n", encoding="utf-8")
             row.update(file=str(file), words=words or len(paper["abstract"].split()), sections="; ".join(
-                f"{at} {line.lstrip('# ')[:40]}" for at, line in enumerate(text, 1) if line.startswith("## ")))
+                f"{at} {line.lstrip('# ')[:60]}" for at, line in enumerate(text, 1) if line.startswith("## ")))
         return row
 
     with ThreadPoolExecutor(8) as workers:
@@ -2068,6 +2111,19 @@ def figures(text, continental=False):
 
 
 MINUS = re.compile(r"(?<![\d%)\]\s])(\s*)\u2212\s+(?=\d)")  # PDF texts print "\u2212 0.11"; behind a number it is a minus between two
+
+
+ONES = ("one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen").split()
+TENS = "twenty thirty forty fifty sixty seventy eighty ninety".split()
+
+
+def in_words(text):
+    """The numbers from two to ninety-nine that a text writes as words, as a sentence does at its start. "One" is mostly no number."""
+    gap, ones = r"[-\u2010\u2011\s]+", "|".join(ONES[:9])
+    found = re.findall(
+        rf"(?<!hundred )(?<!hundred and )(?<!thousand )(?<!thousand and )\b(?:({'|'.join(TENS)})(?:{gap}({ones})|(?!{gap}(?:{ones})\b))|({'|'.join(ONES[1:])}))\b"
+        rf"(?!{gap}(?:hundred|thousand|million|billion|first|second|third|fourth|fifth|sixth|seventh|eighth|ninth)\b)", text.replace("\u00ad", "").lower())
+    return {(TENS.index(ten) * 10 + 20 if ten else 0) + (ONES.index(one or small) + 1 if one or small else 0) for ten, one, small in found}
 
 
 def nearest(quote, text, starts, lines):
@@ -2120,7 +2176,7 @@ def quotes(run, args):
             verdict = "too short"
         else:
             verdict = "missing" if at < 0 or first is None else "found"
-        there = {**figures(quote), **figures(quote, True), **figures(MINUS.sub(r"\1-", quote))}
+        there = {*figures(quote), *figures(quote, True), *figures(MINUS.sub(r"\1-", quote)), *in_words(quote)}
         claim = re.sub(r"(?<![\d.,])\d+\([a-zA-Z]\)", "", entry.get("claim") or "")  # 401(k) is a name
         other = min(([number for value, number in figures(claim, way).items() if value not in there] for way in (True, False)), key=len)
         if verdict == "found" and other:
@@ -2665,8 +2721,22 @@ def find_reference(run, entry, lookup):
     return found
 
 
+def found_in_s2(run, entry):
+    """(the record that the reference names or None, a similar title)."""
+    other = ""
+    for part in title_parts(entry):
+        if paper := s2_match(run, part, S2_FIELDS):
+            row = s2_row(paper)
+            record = {"title": row["title"], "issued": {"date-parts": [[row["year"]]]}, "DOI": row["doi"] if "doi" in row else "", "type": "",
+                      "author": [{"family": name.split()[-1]} for author in paper.get("authors") or [] if (name := author.get("name") or "").strip()]}
+            if fits(entry, record):
+                return record, ""
+            other = row["title"]
+    return None, other
+
+
 def find_paper(run, entry, lookup):
-    """The record in OpenAlex or Crossref."""
+    """The record in OpenAlex or Crossref; Semantic Scholar stands in for a silent OpenAlex."""
     text = entry.get("raw") or " ".join(filter(None, [entry.get("title"), entry.get("author"), entry.get("year")]))
     if not text:
         return None
@@ -2687,6 +2757,14 @@ def find_paper(run, entry, lookup):
         raise
     fitting = sorted((record for record in answer["message"]["items"] if fits(entry, record)),
                      key=lambda record: (len(compare(entry, facts(record))), -placed(entry, facts(record))))
+    silent = "Semantic Scholar did not answer either"
+    if problem and not near and not (fitting and not compare(entry, facts(fitting[0]))) and silent not in run.warnings:  # a minute of trying is enough
+        try:
+            near, similar = found_in_s2(run, entry)
+            problem = Fail(f"Crossref does not have it, OpenAlex did not answer, Semantic Scholar has only a similar title: {similar}") if similar else None
+            run.warn("OpenAlex did not answer, so Semantic Scholar was asked: it holds fewer books and reports. Check `not found` again later")
+        except Fail:
+            run.warn(silent)
     if fitting and not (near and len(compare(entry, facts(near))) < len(compare(entry, facts(fitting[0])))):
         return fitting[0]
     if near:
@@ -2991,6 +3069,12 @@ def issued(record):
     return dates[1] if record.get("volume") and first_year and in_print and int(in_print) > int(first_year) else dates[0]
 
 
+def small(name):
+    """SPRUYT as Spruyt. Not LI, which can be initials, nor MCDONALD and Y\u0130\u011e\u0130T, whose small letters are not plain."""
+    plain_name = name.isupper() and re.search(r"[^\W\d_]{4}", name) and not re.search(r"\bMA?C|\u0130", name)
+    return re.sub(r"[^\W\d_]+", lambda word: word[0].capitalize(), name) if plain_name else name
+
+
 def lean(record):
     """The fields that a citation program uses; Crossref adds references, licences and more."""
     fields = ("volume", "issue", "page", "article-number", "publisher", "DOI", "ISBN", "ISSN", "URL", "version", "language")
@@ -3004,6 +3088,9 @@ def lean(record):
     for role in ("author", "editor"):
         row[role] = [{part: text for part in ("family", "given", "literal", "suffix") if (text := (name.get(part) or "").strip(" ,;"))}
                      or {"literal": name.get("name") or "?"} for name in persons(record, role)]
+        for name in row[role]:
+            if name.get("given") and name.get("family", "").isupper():  # alone it can be UNICEF; else capitals in the given name are initials
+                name.update({part: small(name[part]) for part in ("family", "given") if part in name})
     if not known["years"]:
         del row["issued"]  # pandoc refuses a file with an empty date
     if paper := re.fullmatch(r"10\.3386/([wth]\d+)", bare_doi(record.get("DOI"))):
@@ -3112,6 +3199,8 @@ def cite(run, args):
                 if not doi:
                     return doi, None
                 text = fetch(run, "doi", "/" + urllib.parse.quote(doi, safe="/"), accept=f"text/x-bibliography; style={args.style}").decode("utf-8", "replace").strip()
+                text = re.sub(r"(?<=https://doi\.org/)\S+", lambda match: match[0].lower(), text)
+                text = re.sub(r"(\S*/\S*)|--", lambda match: match[1] or "\u2013", text)  # not in an address
                 with suppress(Fail):  # only for a better year
                     record = (registry.get(bare_doi(doi)) or registered(run, doi) or {}) if args.style == "apa" else {}
                     if (date := issued(record)) != record.get("issued"):

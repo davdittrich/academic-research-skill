@@ -904,7 +904,7 @@ class PapersTest(unittest.TestCase):
         with mock.patch.object(papers, "pdf_lines", lambda _: ["Joyce Berg asked."] * 200):
             row, = self.rows("read", "10.1000/s", "--folder", self.folder / "out")
             self.assertIn("perhaps an earlier version", row["note"])
-            with mock.patch.object(papers, "pdf_lines", lambda _: ["We asked."]):
+            with mock.patch.object(papers, "pdf_lines", lambda _: ["Berg asked."]):
                 note = self.rows("read", "10.1000/s", "--folder", self.folder / "out")[0]["note"]
             self.assertTrue("very little text" in note and "earlier version" in note, note)
             self.server.works["10.1000/s"]["locations"][0]["version"] = "publishedVersion"
@@ -947,6 +947,10 @@ class PapersTest(unittest.TestCase):
         with mock.patch.object(Sources, "on_doi", lambda self, *_: self.reply(text)):
             self.assertEqual(self.run_cli("cite", "10.1000/good", "--style", "apa")[1],
                              "Card, D. (1993). Minimum Wages. NBER. Pinheiro, J. (1999). nlme [Data set]. In CRAN: Packages.\n")
+        text = "Berg, J. (2019). Trust. Games, 10(1), 1--9. https://doi.org/10.1000/GOOD--A doi:10.1000/A--B"
+        with mock.patch.object(Sources, "on_doi", lambda self, *_: self.reply(text)):
+            self.assertEqual(self.run_cli("cite", "10.1000/good", "--style", "apa", "--fresh")[1],
+                             "Berg, J. (2019). Trust. Games, 10(1), 1\u20139. https://doi.org/10.1000/good--a doi:10.1000/A--B\n")
 
     def test_the_number_of_an_nber_paper(self):
         self.assertIn("number={w1}", self.run_cli("cite", "10.3386/w1")[1])
@@ -1460,6 +1464,70 @@ class PapersTest(unittest.TestCase):
     def test_a_text_in_another_script(self):
         paper = {"title": "Financial Literacy of the Population of Russia", "authors": "Olga Kuzina"}
         self.assertFalse(papers.other_document(paper, ["\u041a\u0443\u0437\u0438\u043d\u0430 \u041e.\u0415.", "\u0424\u0438\u043d\u0430\u043d\u0441\u043e\u0432\u0430\u044f \u0433\u0440\u0430\u043c\u043e\u0442\u043d\u043e\u0441\u0442\u044c (HSE)"] * 50))
+
+    def test_semantic_scholar_stands_in_for_openalex(self):
+        """Without OpenAlex, Crossref alone has a later copy of the paper, or nothing."""
+        self.server.broken = {"/openalex": 429, "/openlibrary": 404}
+        self.server.lines = [crossref("10.65215/copy", issued={"date-parts": [[2025]]}, type="posted-content")]
+        match = {"data": [{"paperId": "p", "title": TITLE, "year": 2019, "authors": [{"name": "Joyce Berg"}], "externalIds": {"DOI": "10.1000/GOOD"}}]}
+        real = Sources.on_s2
+
+        def check(answer, code, line):
+            with mock.patch.object(Sources, "on_s2", lambda handler, rest, params: handler.reply(answer, code) if rest == "paper/search/match" else real(handler, rest, params)):
+                _, out = self.run_cli("check", line, "--fresh")
+            row, = csv.DictReader(io.StringIO(out))
+            return row["verdict"], row["doi"]
+
+        line = f"Berg, J. (2019). {TITLE}. Journal of Trust, 3(1), 5-9."
+        self.assertEqual(check(match, 200, line), ("ok", "10.1000/good"))
+        self.assertEqual(check({"error": "none"}, 404, line), ("differs", "10.65215/copy"))
+        invented = "Berg, J. (2019). Citation chasing doubles the yield of teams that review. Journal of Trust, 3(1), 5-9."
+        self.assertEqual(check({"error": "none"}, 404, invented), ("not found", ""))
+        self.assertIn("again later", self.err)
+        self.assertEqual(check({"error": "busy"}, 429, invented), ("unknown", ""))
+        self.assertIn("did not answer either", self.err)
+        self.assertEqual(check(match, 200, invented), ("unknown", ""))  # one near title does not show that there is none
+
+    def test_another_document_is_passed_over(self):
+        strange, right = ["A strategy for the city of Pereira", "Paula Grajales"] * 200, [TITLE, "Joyce Berg"] * 200
+        self.server.works["10.1000/s"] = {**work(9, TITLE, "10.1000/s"), "locations": [
+            {"is_oa": True, "pdf_url": f"{self.base}/files/paper.pdf?{n}"} for n in (1, 2)]}
+        for texts, status in (([strange, right], "full text"), ([strange, strange, strange], "nothing")):
+            left = list(texts)
+            with mock.patch.object(papers, "pdf_lines", lambda _: left.pop(0)):
+                row, = self.rows("read", "10.1000/s", "--folder", self.folder / status, "--fresh")
+            self.assertEqual(row["status"], status)
+            self.assertEqual("left out" in row["note"], status == "nothing", row["note"])
+        self.assertEqual(list((self.folder / "nothing").glob("*.pdf")), [])
+
+    def test_line_numbers_of_a_manuscript(self):
+        whole = "".join(f"word{n} and\n{n}\n" for n in range(1, 80)) + "a reference without a number\n" * 70
+        self.assertIn("word5 and\nword6 and", "\n".join(papers.text_lines(whole)))
+        pages = "\f".join("".join(f"word{page}x{n} and\n{n}\n" for n in range(1, 26)) for page in range(4))
+        self.assertIn("word2x5 and\nword2x6 and", "\n".join(papers.text_lines(pages)))
+        table = "Results\n" + "".join(f"case {n}\n{n}\n" for n in range(1, 20)) + "1204\n"
+        self.assertIn("case 5\n5\ncase 6", "\n".join(papers.text_lines(table)))
+        ranks = "".join(f"a line {n * 7} of text\n" for n in range(100)) + "".join(f"{n}\nland {n}\n" for n in range(1, 80))
+        self.assertIn("land 5\n6\nland 6", "\n".join(papers.text_lines(ranks)))
+
+    def test_a_number_in_words(self):
+        text = "Thirty-six percent of replications and eighteen of ninety seven studies had significant results"
+        (self.folder / "a.txt").write_text(text)
+        for claim, verdict in (("36% and 18 of 97", "found"), ("46%", "number not in quote: 46")):
+            (self.folder / "e.csv").write_text(f'file,quote,claim\na.txt,"{text}","{claim}"\n')
+            self.assertEqual(self.rows("quotes", self.folder / "e.csv", code=verdict != "found")[0]["verdict"], verdict)
+        self.assertEqual(papers.in_words("Five hundred people in the twenty-first century, no one, one hundred and twenty, twenty-five thousand"), set())
+        self.assertEqual(papers.in_words("two five-point scales, twenty-one and fifty"), {2, 5, 21, 50})
+
+    def test_a_title_as_query(self):
+        self.assertEqual(papers.translate("Lloyd England and the German Hanse"), papers.translate("Lloyd England the German Hanse"))
+        self.assertEqual(papers.translate("trust and (a OR b)"), "trust AND (a OR b)")
+        with self.assertRaisesRegex(openalex.Fail, "capital"):
+            papers.translate("trust or reciprocity")
+
+    def test_a_name_in_capitals(self):
+        row = papers.lean(crossref("10.1000/good", author=[{"family": "SPRUYT", "given": "HENDRIK"}, {"family": "O'BRIEN-SMITH", "given": "J. R."}, {"family": "LI", "given": "Bo"}, {"family": "Passos", "given": "LCSP"}, {"name": "UNICEF"}, {"family": "OECD"}, {"family": "MCDONALD", "given": "J."}]))
+        self.assertEqual(row["author"], [{"family": "Spruyt", "given": "Hendrik"}, {"family": "O'Brien-Smith", "given": "J. R."}, {"family": "LI", "given": "Bo"}, {"family": "Passos", "given": "LCSP"}, {"literal": "UNICEF"}, {"family": "OECD"}, {"family": "MCDONALD", "given": "J."}])
 
     # similar
 
