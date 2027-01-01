@@ -1139,6 +1139,197 @@ class PapersTest(unittest.TestCase):
         self.assertEqual(self.run_cli("map", found, "--marks", marks, "--out", self.folder / "map.html")[0], 0, self.err)
         self.assertNotIn("not among them", self.err)
 
+    # fourth round of improvements
+
+    def by_words(self, *works):
+        """Answers a search for titles like OpenAlex: each word must be there."""
+        def answer(run, asked, size, page=1):
+            found = [one for one in works if any(set(title.lower().split()) <= set(one["display_name"].lower().replace(":", "").replace("*", "").split()) for title in asked)]
+            return {"meta": {"count": len(found)}, "results": found}
+        return mock.patch.object(papers, "search_titles", answer)
+
+    def test_a_title_alone(self):
+        title = "Does working at home work? Evidence from a large experiment"
+        works = [{**places(title, (f"10.1000/{name}", kind), by=(who,), year=year), "cited_by_count": count} for name, kind, who, year, count in (
+            ("reprint", "journal", "Al Copy", 1984, 3), ("real", "journal", "Nick Bloom", 2015, 900), ("draft", "repository", "Nick Bloom", 2013, 40))]
+        self.server.titled = [{**places("Does working at home work evidence from a large experiment in Peru", ("10.1000/peru", "journal")), "cited_by_count": 5000}, *works]
+        with mock.patch.dict(REGISTRY, {"10.1000/real": crossref("10.1000/real", title, author=[{"family": "Bloom"}])}):
+            row, = self.rows("check", title)
+        self.assertEqual((row["verdict"], row["differs"], row["doi"]), ("ok", "", "10.1000/real"))
+
+    def test_an_article_without_the_subtitle(self):
+        by = ("Doruk Cengiz", "Arin Dube")
+        article = places("The effect of minimum wages on jobs*", ("10.1000/art", "journal"), by=by, year=2019)
+        draft = places("The effect of minimum wages on jobs: Evidence from the States", ("10.3386/w2", "repository"), by=by, year=2019)
+        record = crossref("10.3386/w2", "The effect of minimum wages on jobs: Evidence from the States", type="report", author=[{"family": "Cengiz"}, {"family": "Dube"}])
+        with mock.patch.dict(REGISTRY, {"10.3386/w2": record, "10.1000/art": crossref("10.1000/art", article["display_name"])}), self.by_words(article, draft):
+            row, = self.rows("check", "10.3386/w2")
+        self.assertEqual(row["published_version"], "10.1000/art")
+
+    def test_cite_takes_the_year_of_the_volume(self):
+        late = crossref("10.1000/late", "A *-algebra of trust\n*", volume="130", **{"published-print": {"date-parts": [[2020, 2]]}})
+        early = crossref("10.1000/early", "Early", **{"published-print": {"date-parts": [[2018, 2]]}})
+        with mock.patch.dict(REGISTRY, {"10.1000/late": late, "10.1000/early": early}):
+            for style, wanted in (("apa", "Berg, J. (2020)."), ("ris", "PY  - 2020"), ("bibtex", "berg2020")):
+                self.assertIn(wanted, self.run_cli("cite", "10.1000/late", "--style", style)[1])
+            self.assertIn("TI  - A *-algebra of trust\n", self.run_cli("cite", "10.1000/late", "--style", "ris")[1])
+            self.assertIn("PY  - 2019", self.run_cli("cite", "10.1000/early", "--style", "ris")[1])
+        for title, kept in (("Low-Wage Jobs*", "Low-Wage Jobs"), ("Searching with A*", "Searching with A*"), ("A study \u2020", "A study"), ("Motion planning with RRT*", "Motion planning with RRT*")):
+            self.assertEqual(papers.facts({"title": [title]})["title"], kept)
+
+    def test_a_similar_title_by_others_is_no_match(self):
+        title = "The economics of minimum wage legislation"
+        self.server.titled = [places(title + " again", ("10.1000/later", "journal"), by=("Burkhauser",), year=1993)]
+        self.server.lines = []
+        with mock.patch.dict(REGISTRY, {"10.1000/later": crossref("10.1000/later", title + " again", author=[{"family": "Burkhauser"}], issued={"date-parts": [[1993]]})}):
+            row, = self.rows("check", f"Stigler, G. J. (1946). {title}. American Economic Review, 36(3), 358-365.", code=1)
+            self.assertEqual((row["verdict"], row["doi"]), ("not found", ""))
+            self.assertFalse(papers.is_cited(f"Stigler, G. J. (1946). {title}. Review, 36(3), 358-365.", crossref("10.1000/part", "Minimum wage legislation", author=[])))
+            self.assertTrue(papers.is_cited("Elgar. (2017). Minimum wage legislation. Elgar.", crossref("10.1000/part", "Minimum wage legislation", author=[])))
+            row, = self.rows("check", f"Stigler, G. J. (1993). {title}. American Economic Review, 36(3), 358-365.", code=1)
+            self.assertEqual(row["verdict"], "differs")
+
+    def test_the_summary_counts_retracted_papers(self):
+        self.rows("check", "10.1000/pulled", "10.1000/good", code=1)
+        self.assertIn("# 2 ok, 1 retracted", self.err)
+
+    def test_a_publisher_note_is_no_abstract(self):
+        note = "Minimum Wages: Comment by David Neumark. Published in volume 90, issue 5, pages 1362-1396 of American Economic Review"
+        index = {word: [at] for at, word in enumerate(dict.fromkeys(note.split()))}
+        self.assertEqual(openalex.abstract(index), "")
+        self.assertEqual(openalex.abstract({"We": [0], "ask": [1]}), "We ask")
+
+    def test_years_for_inspire(self):
+        self.rows("search", "axion OR leptogenesis", "--sources", "inspire", "--since", "2024")
+        self.assertEqual(self.asked("inspire")[0]["q"], "((title axion or abstract axion) or (title leptogenesis or abstract leptogenesis)) and date >= 2024")
+
+    def test_superscripts_stay_apart(self):
+        text = "We asked 45<xref><sup>12</sup></xref> people in 2019<sup>3,4</sup>, p &lt; 10<sup>\u22126</sup>, Ca<sup>2+</sup>"
+        right = "We asked 45^12 people in 2019^3,4, p < 10^\u22126, Ca2+"
+        self.assertEqual(papers.plain(papers.ET.fromstring(f"<p>{text}</p>")), right)
+        self.assertEqual(papers.untagged(text), right)
+        self.assertEqual(papers.untagged(text.replace("sup>", "jats:sup>")), right)
+        self.assertEqual(papers.Page(f"<body><p>{text}</p></body>").lines, [right])
+        self.assertIn(45, papers.figures(right))
+
+    def test_a_word_with_an_ampersand(self):
+        self.assertEqual(papers.translate("R&D AND growth"), '"R&D" AND growth')
+        self.assertEqual(papers.translate("R&D*"), "R&D*")
+
+    def test_an_error_with_code_200(self):
+        for source in ("s2", "econbiz", "eric", "openaire", "crossref"):
+            with self.subTest(source):
+                with mock.patch.object(Sources, "on_" + source, lambda self, *_: self.reply({"error": "Internal, try later"})):
+                    self.assertTrue(self.rows("search", "trust", "--sources", source + ",inspire"))
+                    self.assertIn("NOT SEARCHED " + source, self.err)
+                self.rows("search", "trust", "--sources", source + ",inspire")
+                self.assertNotIn("NOT SEARCHED", self.err)
+        with self.assertRaises(openalex.Fail):
+            papers.parse_xml(b"<eFetchResult><ERROR>x</ERROR></eFetchResult>", "pubmed", "PubmedArticleSet")
+
+    def test_addresses_and_tags_in_bibtex(self):
+        text = papers.keyed(papers.written({"type": "article-journal", "title": "The <i> tag", "URL": "https://example.org/view?id=3&section=2&copy=1"}, "bibtex"), set())
+        self.assertIn("url={https://example.org/view?id=3&section=2&copy=1}", text)
+        self.assertIn("The <i> tag", text)
+
+    def test_a_query_with_a_mistake(self):
+        self.rows("search", "--sources", "pubmed", "--own", "pubmed=", code=1)
+        self.assertIn("--own pubmed= is empty", self.err)
+        self.rows("search", ") a (", code=1)
+        self.assertIn("not closed", self.err)
+
+    def test_typographic_quotation_marks(self):
+        self.rows("search", "\u201ctrust game\u201d AND culture", "--sources", "pubmed", "--own", "econbiz=\u201cgift exchange\u201d")
+        self.assertEqual(self.asked("pubmed")[0]["term"], '"trust game"[tiab] AND culture[tiab]')
+        self.assertEqual(self.asked("econbiz")[0]["q"], '"gift exchange"')
+
+    def test_crossref_without_excluded_words(self):
+        for query, asked in (("trust NOT ((rat OR mouse) AND model)", "trust"), ('trust AND "to be NOT seen"', "trust to be NOT seen"),
+                             ('(trust NOT "rat model") AND (culture OR norms)', "trust culture norms"), ("trust AND NOT rat", "trust")):
+            self.server.seen.clear()
+            self.rows("search", query, "--sources", "crossref", "--fresh")
+            self.assertEqual(self.asked("crossref")[0]["query.bibliographic"], asked)
+
+    def test_the_first_scan_stays(self):
+        def files(source, rest, params):
+            source.reply(b"%PDF " + rest.encode())
+        paper, folder = {"links": [f"{self.base}/files/article", f"{self.base}/files/more"]}, self.folder / "p"
+        folder.mkdir()
+        with mock.patch.object(papers, "pdf_lines", lambda file: []), mock.patch.object(Sources, "on_files", files):
+            papers.full_text(openalex.Run(), paper, folder, "x", [])
+        self.assertEqual(Path(paper["scan"]).read_bytes(), b"%PDF article")
+
+    def test_no_log_without_rows(self):
+        log = self.folder / "l.md"
+        self.rows("search", "trust", "--sources", "eric", "--log", log, "--columns", "id,titel", code=1)
+        self.assertFalse(log.exists())
+
+    def test_a_damaged_answer(self):
+        self.rows("search", "trust", "--sources", "eric")
+        for damage in (b"", papers.gzip.compress(b""), papers.gzip.compress(b"x" * 99)[:12] + b"\xff" * 9):
+            for file in openalex.cache_folder().glob("?" * 64):
+                file.write_bytes(damage)
+            self.assertTrue(self.rows("search", "trust", "--sources", "eric"))
+
+    def test_compressed_answers(self):
+        def eric(source, rest, params):
+            self.assertEqual(source.headers["Accept-Encoding"], "gzip")
+            source.reply(papers.gzip.compress(b'{"response": {"docs": [{"title": "Packed"}], "numFound": 1}}'), Content_Encoding="gzip")
+        with mock.patch.object(Sources, "on_eric", eric):
+            self.assertEqual([row["title"] for row in self.rows("search", "trust", "--sources", "eric")], ["Packed"])
+
+    def test_pages_side_by_side(self):
+        real, both = papers.fetch_json, threading.Barrier(2)
+
+        def slow(run, service, path="", params=None, **more):
+            if service == "openaire" and params["page"] > 1:
+                both.wait(3)  # breaks when the pages come one after the other
+            return real(run, service, path, params, **more)
+        with mock.patch.object(papers, "fetch_json", slow):
+            _, total, rows = papers.from_openaire(openalex.Run(), "a", None, None, None, 300)
+        self.assertEqual((total, len(rows)), (230, 230))
+
+    def test_no_second_question(self):
+        rows = [{"id": "x", "pmid": "5", "doi": "", "abstract": "", "found_in": source} for source in ("europepmc", "eric")]
+        papers.details(openalex.Run(), rows[:1])
+        self.assertEqual(self.asked("europepmc"), [])
+        papers.details(openalex.Run(), rows)
+        self.assertEqual(len(self.asked("europepmc")), 1)
+
+    def test_a_title_alone_is_not_its_comment(self):
+        self.server.titled = [{**places(TITLE + ": a comment", ("10.1000/comment", "journal"), by=("Ernst Fehr",), year=2005), "cited_by_count": 100},
+                              {**places(TITLE, ("10.1000/good", "journal")), "cited_by_count": 10}]
+        self.assertEqual(self.rows("check", TITLE, code=0)[0]["doi"], "10.1000/good")
+
+    def test_titles_that_are_escaped_twice(self):
+        record = crossref("10.1000/twice", "Growth of &lt;i&gt;Homo&lt;/i&gt; in Trade &amp;amp; Labour to 10<sup>5</sup>, CD4<sup>+</sup>, the 21<sup>st</sup>", publisher="Wiley &amp; Sons")
+        with mock.patch.dict(REGISTRY, {"10.1000/twice": record}):
+            text = self.run_cli("cite", "10.1000/twice")[1]
+            self.assertIn("in Trade \\& Labour to 10$^{5}$, {CD4}+, the 21st}", text)
+            self.assertIn("publisher={Wiley \\& Sons}", text)
+            self.assertNotIn("<", text)
+        self.assertEqual(papers.escaped("$10^5$ and 10^\u22123"), "{$10^5$} and 10$^{\u22123}$")
+        self.assertEqual(papers.untagged("<i>10</i><sup>3</sup>"), "10^3")
+
+    def test_a_named_style_without_crossref(self):
+        self.server.broken = {"/crossref": 500}
+        self.assertIn("Berg, J. (2019).", self.run_cli("cite", "10.1000/good", "--style", "apa")[1])
+        self.server.broken = {}
+        late = crossref("10.1000/late", "Late", volume="3", **{"published-print": {"date-parts": [[2020]]}})
+        with mock.patch.dict(REGISTRY, {"10.1000/late": late}):
+            self.assertIn("(2019)", self.run_cli("cite", "10.1000/late", "--style", "ieee")[1])  # a year in brackets can be in the title
+
+    def test_a_title_without_a_sign_before_it(self):
+        record = crossref("10.1000/plain", TITLE, author=[])
+        for start, cited in (("World Bank 2019 ", True), ("1 ", True), ("The economics of ", False)):
+            self.assertEqual(papers.is_cited(f"{start}{TITLE}. J Econ 3, 1-20.", record), cited, start)
+
+    def test_a_used_up_budget_costs_one_search(self):
+        title = "The effect of minimum wages on jobs: Evidence from the States"
+        self.server.broken = {"/openalex": 403}
+        papers.namesake(openalex.Run(), crossref("10.3386/w2", title), papers.is_working_paper)
+        self.assertEqual(len(self.asked("crossref")), 1)
+
     # similar
 
     def test_papers_that_are_cited_together(self):
@@ -2249,7 +2440,9 @@ class PapersTest(unittest.TestCase):
             threading.Event().wait(0.03)
             with lock:
                 now[0] -= 1
-            return io.BytesIO(b"{}")
+            answer = io.BytesIO(b"{}")
+            answer.headers = {}
+            return answer
 
         with mock.patch.object(papers.opener, "open", slow):
             for service in ("crossref", "openaire"):

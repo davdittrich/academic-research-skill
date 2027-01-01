@@ -33,6 +33,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext, suppress
 from pathlib import Path
@@ -133,7 +134,7 @@ def cache_folder():
 
 
 def saved_answer(file):
-    with suppress(OSError, EOFError, ValueError):
+    with suppress(OSError, EOFError, ValueError, zlib.error):
         if time.time() - file.stat().st_mtime < KEEP:
             return json.loads(gzip.decompress(file.read_bytes()))
     return None
@@ -345,7 +346,8 @@ def name(record, *path):
 
 def abstract(index):
     words = sorted((at, word) for word, places in (index or {}).items() for at in places)
-    return " ".join(word for _, word in words)
+    text = " ".join(word for _, word in words)
+    return "" if re.search(r"Published in volume \d+, issue \d", text) else text  # a note of the AEA journals
 
 
 def compact_work(work, with_abstract=False):

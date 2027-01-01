@@ -47,6 +47,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, nullcontext, suppress
 from html.parser import HTMLParser
@@ -179,12 +180,11 @@ def fetch(run, service, path="", params=None, accept="*/*", tries=0, timeout=TIM
     host = urllib.parse.urlsplit(url).netloc
     file = openalex.cache_folder() / hashlib.sha256(json.dumps([url, accept] + ([body] if body else [])).encode()).hexdigest()
     if not run.fresh:
-        with suppress(OSError, EOFError):
-            if time.time() - file.stat().st_mtime < openalex.KEEP:
-                raw = gzip.decompress(file.read_bytes())
+        with suppress(OSError, EOFError, zlib.error):  # a damaged file counts as none
+            if time.time() - file.stat().st_mtime < openalex.KEEP and (raw := gzip.decompress(file.read_bytes())):
                 run.reused += 1
                 return raw
-    request = urllib.request.Request(url, headers={"Accept": accept, "User-Agent": "academic-research-skill"})
+    request = urllib.request.Request(url, headers={"Accept": accept, "Accept-Encoding": "gzip", "User-Agent": "academic-research-skill"})
     if body:
         request.data = json.dumps(body).encode()
         request.add_header("Content-Type", "application/json")
@@ -202,7 +202,8 @@ def fetch(run, service, path="", params=None, accept="*/*", tries=0, timeout=TIM
             with alone.get(service, nullcontext()):
                 time.sleep(turn(host, GAPS.get(service + "/" * bool(path), GAPS.get(service, GAPS.get(host, 0)))))
                 with opener.open(request, timeout=timeout) as response:
-                    raw = response.read(LARGEST + 1)
+                    packed = response.headers.get("Content-Encoding") == "gzip"
+                    raw = (gzip.GzipFile(fileobj=response) if packed else response).read(LARGEST + 1)
             if len(raw) > LARGEST:
                 raise Fail(f"{host}: the file is too large")
             if check:
@@ -218,36 +219,44 @@ def fetch(run, service, path="", params=None, accept="*/*", tries=0, timeout=TIM
                 wait = max(wait, (moment - datetime.datetime.now(datetime.timezone.utc)).total_seconds())
             if error.code != 429 and error.code < 500 or wait > openalex.MAX_WAIT:
                 raise problem from None
-        except (OSError, http.client.HTTPException, ValueError) as error:
+        except (OSError, EOFError, zlib.error, http.client.HTTPException, ValueError) as error:
             problem = Fail(f"{host}: {error}")
         if attempt < tries - 1:
             time.sleep(wait)
     raise problem
 
 
+NEEDS = {"crossref": "message", "econbiz": "hits", "eric": "response", "openaire": "header"}  # the field that every good answer has
+
+
 def fetch_json(run, service, path="", params=None, accept="application/json", body=None, tries=0, needs=""):
     """`needs` names the field without which the answer is a failure, also when it came as HTTP 200."""
+    needs = needs or NEEDS.get(service)
+
     def parsed(raw):
         try:
             answer = json.loads(raw)
         except ValueError:  # some hosts answer 200 with a page for people
             raise Fail(f"{service}: the answer is not JSON") from None
-        if needs and needs not in answer:
+        if needs and answer.get(needs) is None:
             raise Fail(f"{service}: {answer.get('errMsg') or answer.get('message') or 'no result list'}")
         return answer
 
     return parsed(fetch(run, service, path, params, accept, tries, body=body, check=parsed))
 
 
-def fetch_xml(run, service, path="", params=None):
-    return parse_xml(fetch(run, service, path, params, check=lambda raw: parse_xml(raw, service)), service)
+def fetch_xml(run, service, path="", params=None, root=""):
+    return parse_xml(fetch(run, service, path, params, check=lambda raw: parse_xml(raw, service, root)), service)
 
 
-def parse_xml(raw, service):
+def parse_xml(raw, service, root=""):
     try:
-        return ET.fromstring(raw)
+        node = ET.fromstring(raw)
     except ET.ParseError:
         raise Fail(f"{service}: the answer is not XML") from None
+    if root and node.tag != root:
+        raise Fail(f"{service}: {plain(node)[:200] or 'no result list'}")
+    return node
 
 
 def absent(problem):
@@ -302,16 +311,23 @@ def identify(raw):
     return {}
 
 
+def raised(text):
+    """Text with ^ for the mark of a superscript between two digits: 45 people with a note 12 are not 4512."""
+    return re.sub(r"(?<=\d)\0(?=[-\u2212]?\d)", "^", text).replace("\0", "")
+
+
 def plain(node):
     """The text of an XML node on one line."""
     def parts(node):
         yield node.text or ""
         for child in node:
+            if local(child) == "sup":
+                yield "\0"
             if local(child) != "tex-math":
                 yield from parts(child)
             yield child.tail or ""
 
-    return " ".join("".join(parts(node)).split()) if node is not None else ""
+    return " ".join(raised("".join(parts(node))).split()) if node is not None else ""
 
 
 def local(node):
@@ -319,7 +335,8 @@ def local(node):
 
 
 def untagged(text):
-    return " ".join(html.unescape(re.sub(TAG, "", text or "")).split())
+    marked = re.sub(r"<(?:\w+:)?sup\b[^<>]*>", "\0", text or "")
+    return " ".join(html.unescape(raised(re.sub(TAG, "", marked))).split())
 
 
 LETTERS = str.maketrans({"\u00f8": "o", "\u0142": "l", "\u0111": "d", "\u00f0": "d", "\u00fe": "th", "\u00df": "ss", "\u00e6": "ae", "\u0153": "oe", "\u0131": "i", "&": "and"})
@@ -380,8 +397,8 @@ def people(names):
 # ---------------------------------------------------------------- search
 
 def together(token):
-    """A word with a hyphen as a phrase, else most sources search for COVID and 19."""
-    return f'"{token}"' if "-" in token and token[0] != '"' else token
+    """A word with a hyphen or an ampersand as a phrase, else most sources search for COVID and 19, or R and D."""
+    return f'"{token}"' if re.search("[-&/]", token) and token[0] != '"' else token
 
 
 def translate(query, term=str, negation="NOT"):
@@ -403,6 +420,8 @@ def translate(query, term=str, negation="NOT"):
         if token == "(":
             levels.append(set())
         elif token == ")":
+            if len(levels) == 1:
+                raise Fail("a quotation mark or a bracket is not closed")
             levels.pop()
         elif token in ("AND", "OR", negation):
             levels[-1].add(token == "OR")
@@ -462,7 +481,7 @@ def from_pubmed(run, query, own, since, until, limit):
     rows = []
     for start in range(0, len(found["idlist"]), 200):
         ids = ",".join(found["idlist"][start:start + 200])
-        answer = fetch_xml(run, "pubmed", "/efetch.fcgi", {"db": "pubmed", "id": ids, "retmode": "xml"})
+        answer = fetch_xml(run, "pubmed", "/efetch.fcgi", {"db": "pubmed", "id": ids, "retmode": "xml"}, root="PubmedArticleSet")
         rows += [pubmed_row(node) for node in answer if node.tag in ("PubmedArticle", "PubmedBookArticle")]
     return asked, int(found["count"]), rows
 
@@ -535,8 +554,6 @@ def from_econbiz(run, query, own, since, until, limit):
     if since or until:
         asked = f"({asked}) AND date:[{since or 1000} TO {until or 3000}]"
     answer = fetch_json(run, "econbiz", "", {"q": asked, "size": limit})
-    if "hits" not in answer:
-        raise Fail("econbiz: no result list")
 
     def listed(value):
         return value if isinstance(value, list) else [value] if value else []
@@ -559,9 +576,7 @@ def from_eric(run, query, own, since, until, limit):
     asked = own or translate(query, lambda term: f"(title:{term} OR description:{term})")
     if since or until:
         asked = f"({asked}) AND publicationdateyear:[{since or 1000} TO {until or 3000}]"
-    answer = fetch_json(run, "eric", "", {"search": asked, "format": "json", "rows": limit}).get("response")
-    if not answer:
-        raise Fail("eric: no result list")
+    answer = fetch_json(run, "eric", "", {"search": asked, "format": "json", "rows": limit})["response"]
     rows = [{"title": untagged(doc.get("title")), "year": doc.get("publicationdateyear"),
              "authors": people(map(given_first, doc.get("author") or [])), "source": doc.get("source"),
              "type": "; ".join(doc.get("publicationtype") or []).lower(), **identify(bare_doi(doc.get("url") or "")),
@@ -576,9 +591,7 @@ def from_s2(run, query, own, since, until, limit):
               "fields": S2_FIELDS}
     if since or until:
         params["year"] = f"{since or ''}-{until or ''}"
-    answer = fetch_json(run, "s2", "/paper/search/bulk", params)
-    if "data" not in answer:
-        raise Fail("s2: no result list")
+    answer = fetch_json(run, "s2", "/paper/search/bulk", params, needs="data")
     return asked, answer.get("total"), [s2_row(paper) for paper in answer["data"][:limit]]
 
 
@@ -642,19 +655,21 @@ def from_openaire(run, query, own, since, until, limit):
         params["toPublicationDate"] = f"{until}-12-31"
 
     def walk(part):
-        for page in range(1, -(-limit // size) + 1):
-            answer = fetch_json(run, "openaire", "", {"search": part, "page": page, **params})
-            if page == 1:
-                totals.append(answer["header"]["numFound"])
+        def read(page):
+            return fetch_json(run, "openaire", "", {"search": part, "page": page, **params})
+
+        start = read(1)
+        totals.append(start["header"]["numFound"])
+        pages = range(2, math.ceil(min(limit, totals[-1]) / size) + 1)
+        for answer in itertools.chain([start], (workers.map if len(parts) == 1 else map)(read, pages)):  # of several parts only what is needed
             yield from ((record["id"], openaire_row(record)) for record in answer["results"])  # only roughly in order; sorting finds less
-            if len(answer["results"]) < size:
-                return
 
     rows = {}
-    for name, row in heapq.merge(*map(walk, parts), key=lambda pair: -pair[1]["cited_by_count"]):  # reads a page when it needs it
-        rows.setdefault(name, row)
-        if len(rows) == limit:
-            break
+    with ThreadPoolExecutor(4) as workers:
+        for name, row in heapq.merge(*map(walk, parts), key=lambda pair: -pair[1]["cited_by_count"]):
+            rows.setdefault(name, row)
+            if len(rows) == limit:
+                break
     return asked + (f" (asked in {len(parts)} parts, a hit can count in each)" if len(parts) > 1 else ""), sum(totals), list(rows.values())
 
 
@@ -737,8 +752,17 @@ CROSSREF_FIELDS = "DOI,title,subtitle,author,issued,container-title,type,is-refe
 
 def from_crossref(run, query, own, since, until, limit):
     """It has no AND, OR and NOT: it ranks by the words, so the first rows are the good ones."""
-    asked = own or " ".join(dict.fromkeys(re.findall(r'[^\s()"]+', re.sub(
-        r'\bNOT\s+("[^"]*"|\([^)]*\)|\S+)|\b(?:AND|OR)\b', " ", query))))
+    words, depth, refused_at = [], 0, None
+    for token in re.findall(r'"[^"]*"|[()]|[^\s()"]+', query or ""):
+        if token == "NOT" and refused_at is None:
+            refused_at = depth
+            continue
+        depth += {"(": 1, ")": -1}.get(token, 0)
+        if refused_at is None and token not in ("AND", "OR", "(", ")"):
+            words += token.strip('"').split()
+        elif refused_at == depth:  # behind the word or the bracket that is not wanted
+            refused_at = None
+    asked = own or " ".join(dict.fromkeys(words))
     params = {"query.bibliographic": asked, "rows": limit,
               "select": CROSSREF_FIELDS}
     if since or until:
@@ -771,6 +795,8 @@ def crossref_row(record):
 def from_inspire(run, query, own, since, until, limit):
     asked = own or re.sub(r'"[^"]*"|\b(?:AND|OR|NOT)\b', lambda m: m[0] if m[0][0] == '"' else m[0].lower(),
                           translate(query, lambda term: f"(title {term} or abstract {term})"))
+    if since or until:
+        asked = f"({asked})"
     for sign, year in ((">=", since), ("<=", until)):
         asked += f" and date {sign} {year}" if year else ""
     answer = fetch_json(run, "inspire", "", {
@@ -874,7 +900,7 @@ def details(run, rows):
                          ("pmid", [row["pmid"] for row in unknown if row["pmid"] and not row["doi"]])):
         jobs += [("openalex", f"{kind}:{'|'.join(batch)}", len(batch)) for batch in batches(values, openalex.PAGE)]
     bare = [f"(EXT_ID:{row['pmid']} AND SRC:MED)" if row["pmid"] else f'DOI:"{row["doi"]}"'
-            for row in rows if not row["abstract"] and (row["pmid"] or row["doi"])]
+            for row in rows if not row["abstract"] and (row["pmid"] or row["doi"]) and "europepmc" not in row["found_in"]]
     jobs += [("europepmc", " OR ".join(batch), len(batch) * 2) for batch in batches(bare, BATCH)]
 
     def look(job):
@@ -1464,9 +1490,13 @@ def export_rows(records, file):
 
 
 def search(run, args):
+    straight = {0x201c: '"', 0x201d: '"', 0x201e: '"'}  # from a word processor
+    args.query = args.query and args.query.translate(straight)
     own = {}
     for text in args.own:
-        source, _, query = text.partition("=")
+        source, _, query = text.translate(straight).partition("=")
+        if not query.strip():
+            raise Fail(f"--own {source}= is empty")
         own[source] = query
     names = list(dict.fromkeys([*args.sources.split(","), *own])) if args.query or own or not args.add else []
     if wrong := [name for name in names if name not in SOURCES]:
@@ -1518,10 +1548,10 @@ def deliver(run, args, lines, lists, limit=None):
         if lost:
             run.warn(f"known papers not found: {' '.join(lost)}")
     new = [row for row in rows if not numbers(row) & read][:limit]
-    if args.log:
-        openalex.log(args, lines, f"{len(rows)} papers after removing duplicates, {len(new)} new")
     args.columns = args.columns or (None if args.out else BRIEF)
     openalex.write(run, args, new)
+    if args.log:
+        openalex.log(args, lines, f"{len(rows)} papers after removing duplicates, {len(new)} new")
 
 
 # ---------------------------------------------------------------- read
@@ -1576,7 +1606,7 @@ class Page(HTMLParser):
         self.lines = [re.sub(r"^#+ Abstract$", "## Abstract", line) for line in self.lines[start + 1:]]
 
     def flush(self):
-        if text := " ".join("".join(self.part).split()):
+        if text := " ".join(raised("".join(self.part)).split()):
             self.lines.append(self.mark + text)
         self.part, self.mark = [], ""
 
@@ -1592,8 +1622,8 @@ class Page(HTMLParser):
             self.flush()
             if re.fullmatch(r"h\d", tag):
                 self.mark = "#" * int(tag[1]) + " "
-        elif tag in ("td", "th"):
-            self.part.append(" | ")
+        elif tag in ("td", "th", "sup"):
+            self.part.append("\0" if tag == "sup" else " | ")
 
     def handle_endtag(self, tag):
         if self.hidden:
@@ -1795,11 +1825,11 @@ def full_text(run, paper, folder, name, troubles):
         raw = fetch(run, link, tries=2, timeout=20)  # one of many hosts; a slow one must not hold the rest
         if b"%PDF" not in raw[:1024]:
             return []  # a landing page
-        file = folder / f"{name}.pdf"
+        file = folder / (f"{name}_2.pdf" if paper.get("scan") else f"{name}.pdf")  # the user may have to read the scan
         file.write_bytes(raw)
         lines = pdf_lines(file)
         if lines == []:
-            paper["scan"] = str(file)
+            paper["scan"] = paper.get("scan") or str(file)
         elif link in paper.get("earlier", ()):
             paper["text_note"] = "perhaps an earlier version than the article: compare the numbers"
         return lines
@@ -1846,10 +1876,11 @@ def add_s2_texts(run, found, folder):
     def add(one):
         link = links.get(one["paper"]["doi"]) or ""
         if link and "doi.org/" not in link:
-            part = {"links": [link]}
+            part = {"links": [link], "scan": one["paper"].get("scan")}
             one["route"], one["lines"] = full_text(run, part, folder, one["name"], one["troubles"])
-            for note in part.keys() & {"by_hand", "scan"}:
-                one["paper"].setdefault(note, part[note])
+            for note in ("by_hand", "scan"):
+                if part.get(note):
+                    one["paper"].setdefault(note, part[note])
 
     links = {}
     for start in range(0, len(missing), 500):
@@ -2304,7 +2335,7 @@ def asked_title(title):
 
 def search_titles(run, asked, size, page=1):
     return openalex.call(run, "/works", {"filter": "display_name.search:" + "|".join(asked), "per_page": size, "page": page,
-                                         "select": "doi,display_name,publication_year,authorships,type,locations,is_retracted"})
+                                         "select": "doi,display_name,publication_year,authorships,type,locations,is_retracted,cited_by_count"})
 
 
 def titles_ahead(run, titles):
@@ -2346,7 +2377,7 @@ def titled(run, title):
     asked = asked_title(title)
     records = []
     for work in run.titles[key(asked)] if key(asked) in run.titles else search_titles(run, [asked], 10)["results"]:
-        record = {"title": work["display_name"], "issued": {"date-parts": [[work["publication_year"]]]}, "is_retracted": work.get("is_retracted"),
+        record = {"title": work["display_name"], "issued": {"date-parts": [[work["publication_year"]]]}, "is_retracted": work.get("is_retracted"), "citations": work.get("cited_by_count") or 0,
                   "author": [{"family": openalex.name(a, "author").split()[-1]} for a in work["authorships"] if openalex.name(a, "author")]}
         kinds = {}
         for place in sorted(work.get("locations") or [], key=lambda place: (place.get("source") or {}).get("type") not in ("journal", "conference")):
@@ -2394,6 +2425,7 @@ def facts(record):
     years = {(record.get(field) or {}).get("date-parts", [[None]])[0][0]
              for field in ("issued", "published", "published-print", "published-online")}
     full, extra = untagged(first(record.get("title"))), untagged(first(record.get("subtitle")))
+    full = re.sub(r"(?:\s+|(?<=[a-z]{3}))[*\u2020\u2021]+$", "", full)  # of a footnote
     full = f"{full}: {extra}" if extra and key(extra) not in key(full) else full
     mark, title = split_mark(full)
     if extra and ":" in (main := untagged(first(record.get("title")))):
@@ -2430,6 +2462,11 @@ def placed(entry, known):
     return (known["volume"] in given) + bool(known["pages"] & given)
 
 
+def title_only(entry, title):
+    """Is the line nothing but this title?"""
+    return bool(entry.get("raw")) and key(entry["raw"]) in (key(title), key(title.split(":")[0]))
+
+
 def compare(entry, known):
     """What the reference says differently from the registry."""
     wrong = []
@@ -2440,7 +2477,7 @@ def compare(entry, known):
         years = {int(year) for year in re.findall(r"\b((?:1[6-9]|20)\d\d)[a-z]?\b", rest)}
         if years and wrong_year(years, known):
             wrong.append("year")
-        if known["names"] and len(rest.split()) > 3 and not has_author(rest, known["names"][0]):
+        if known["names"] and len(rest.split()) > 3 and not title_only(entry, known["title"]) and not has_author(rest, known["names"][0]):
             wrong.append("first author")
         line = re.sub(NO_PAGES, " ", entry["raw"])
         titled = {found[1:] for found in PAGES.findall(f": {known['title']}")}
@@ -2478,7 +2515,7 @@ def is_cited(line, record):
     if len(key(matched)) < 15:
         return is_short_title(line, matched, facts(record))
     before = re.split(r"\W+".join(re.findall(r"\w+", main)), line, maxsplit=1, flags=re.I)[0]
-    return bool(record.get("author")) or before == line or not re.search(r"\bIn\b:?\s", before)
+    return bool(record.get("author")) or before == line or not re.search(r"\bIn\b:?\s|\b[a-z]+\s+$", before)  # "x" inside "The economics of x"
 
 
 def is_short_title(line, title, known):
@@ -2533,7 +2570,8 @@ def found_by_title(run, entry, parts):
     """The OpenAlex record that the reference names, if possible one without a difference."""
     near = None
     for part in parts:
-        for record in titled(run, part):
+        for record in sorted(titled(run, part), key=lambda record: (
+                key(entry["raw"]) != key(record["title"]), -record["citations"]) if title_only(entry, record["title"]) else (2, 0)):
             if record["author"] and fits(entry, record):  # a volume has no author there
                 if not compare(entry, facts(record)):
                     return record
@@ -2655,14 +2693,18 @@ def namesake(run, record, wanted):
         main = min(title, two, key=len)  # only one has a subtitle
         return len(key(main)) >= 15 and key(max(title, two, key=len).split(":")[0]) == key(main) and sorted(names) == sorted(people)
 
-    try:  # it found 21 of 40 in 2 seconds, Crossref 17 in 250
-        found = titled(run, title)
-    except Fail:
-        found = fetch_json(run, "crossref", "", {"query.title": title[:300], "query.author": known["names"][0], "rows": 10,
-                                                 "select": "DOI,type,title,subtitle,author,issued,published"})["message"]["items"]
-    for one in sorted(found, key=lambda one: bare_doi(one["DOI"]).startswith("10.2139/")):  # SSRN last: it refuses programs
-        if wanted(one) and same(facts(one)) and bare_doi(one["DOI"]) != bare_doi(record.get("DOI")):
-            return bare_doi(one["DOI"])
+    main = title.split(":")[0]
+    for asked in dict.fromkeys([title, main if len(main.split()) > 3 else title]):  # often only the working paper has a subtitle
+        try:  # it found 21 of 40 in 2 seconds, Crossref 17 in 250
+            found = titled(run, asked)
+        except Fail:
+            if asked != title:
+                break
+            found = fetch_json(run, "crossref", "", {"query.title": asked[:300], "query.author": known["names"][0], "rows": 10,
+                                                     "select": "DOI,type,title,subtitle,author,issued,published"})["message"]["items"]
+        for one in sorted(found, key=lambda one: bare_doi(one["DOI"]).startswith("10.2139/")):  # SSRN last: it refuses programs
+            if wanted(one) and same(facts(one)) and bare_doi(one["DOI"]) != bare_doi(record.get("DOI")):
+                return bare_doi(one["DOI"])
     return ""
 
 
@@ -2788,6 +2830,8 @@ def check(run, args):
         row.update(verdict="differs" if wrong else "ok", differs=", ".join(wrong), doi=doi, title=known["title"],
                    year=" or ".join(map(str, known["years"])), author=first(known["names"]))
         by_title = not entry.get("doi") and not paper
+        if by_title and {"year", "first author"} <= {*wrong} and key(known["title"].split(":")[0]) not in key(entry.get("raw") or entry.get("title")):
+            return {**dict.fromkeys(row, ""), "input": entry["key"], "verdict": "not found"}  # a similar title by others
         found = ["perhaps a review of the cited book"] if by_title and "first author" in wrong and not in_journal(entry) and "book" not in record.get("type", "").replace("book-review", "") else []
         found += ["the match is a working paper, not the cited article"] if by_title and wrong and is_working_paper(record) and in_journal(entry) else []
         found += ["Open Library has the main title only: look for the subtitle"] if record.get("main_only") else []
@@ -2872,6 +2916,7 @@ def check(run, args):
     args.columns = None
     openalex.write(run, args, rows)
     counts = collections.Counter(row["verdict"] for row in rows)
+    counts["retracted"] = sum(bool(re.search(r"(?:^|; )(?:retraction|withdrawal|removal|marked as retracted|the registry has the title)", row["notices"])) for row in rows)
     for name, text in (("published_version", "with an article"), ("replications", "replicated"), ("data", "with data or code")):
         counts[text] = sum(bool(row[name]) for row in rows)
     print("# " + ", ".join(f"{count} {verdict}" for verdict, count in counts.items() if count), file=sys.stderr)
@@ -2881,7 +2926,7 @@ def check(run, args):
 
 
 STYLES = ("bibtex", "ris", "csl")  # written here; the registry writes every other style
-CITED = ("DOI,type,title,subtitle,author,editor,issued,container-title,volume,issue,page,article-number,publisher,ISBN,ISSN,URL")
+CITED = ("DOI,type,title,subtitle,author,editor,issued,published-print,container-title,volume,issue,page,article-number,publisher,ISBN,ISSN,URL")
 KINDS = {  # type in Crossref, OpenAlex or CSL: type in CSL, BibTeX and RIS
     **dict.fromkeys(("journal-article", "article-journal", "article", "review", "letter", "editorial"), ("article-journal", "article", "JOUR")),
     **dict.fromkeys(("proceedings-article", "paper-conference"), ("paper-conference", "inproceedings", "CPAPER")),
@@ -2892,6 +2937,13 @@ KINDS = {  # type in Crossref, OpenAlex or CSL: type in CSL, BibTeX and RIS
     "dataset": ("dataset", "misc", "DATA")}
 
 
+def issued(record):
+    """The date of the volume. Crossref has the first one, often a year earlier and online."""
+    dates = [record.get(field) for field in ("issued", "published-print")]
+    first_year, in_print = (((date or {}).get("date-parts") or [[None]])[0][0] for date in dates)
+    return dates[1] if record.get("volume") and first_year and in_print and int(in_print) > int(first_year) else dates[0]
+
+
 def lean(record):
     """The fields that a citation program uses; Crossref adds references, licences and more."""
     fields = ("volume", "issue", "page", "article-number", "publisher", "DOI", "ISBN", "ISSN", "URL", "version", "language")
@@ -2899,8 +2951,9 @@ def lean(record):
     if kind in ("article", "article-journal") and not record.get("container-title"):
         kind = "preprint"  # what arXiv calls an article
     row = {"id": record.get("DOI") or record.get("id"), "type": KINDS.get(kind, [kind if kind == "software" else "document"])[0],
-           "title": known["full"], "container-title": book_or_journal(record), "issued": record.get("issued"),
+           "title": untagged(known["full"]), "container-title": book_or_journal(record), "issued": issued(record),  # some titles are escaped twice
            **{field: first(record.get(field)) for field in fields}}
+    row["publisher"] = untagged(row["publisher"])
     for role in ("author", "editor"):
         row[role] = [{part: text for part in ("family", "given", "literal", "suffix") if (text := (name.get(part) or "").strip(" ,;"))}
                      or {"literal": name.get("name") or "?"} for name in persons(record, role)]
@@ -2920,7 +2973,9 @@ TEX = r"(?<!\\)\$\$(.+?)\$\$|(?<!\\)\$(?!\s*/|[^$\\^_]*\$\d)([^$]*[^$/])\$|\\\((
 def escaped(text):
     """Text for BibTeX. Mathematics and commands stay, in braces because the styles would lower them."""
     def one(match):
-        *kept, sign = match.groups()
+        *kept, power, sign = match.groups()
+        if power:
+            return f"$^{{{power}}}$"
         if sign:
             return "\\" + sign
         display, inline, latex, command = (part and re.sub(r"(?<!\\)([&%#])", r"\\\1", part) for part in kept)
@@ -2928,7 +2983,7 @@ def escaped(text):
             return f"{{${maths.strip()}$}}"
         return f"{{{{{command}}}}}"  # in one pair of braces a command still gets its text lowered
 
-    return re.sub(rf"{TEX}|(?<!\\)([&%$#_])", one, str(text))
+    return re.sub(rf"{TEX}|(?<=\d)\^([-\u2212]?\d+)|(?<!\\)([&%$#_])", one, str(text))
 
 
 def shielded(title):
@@ -2990,7 +3045,7 @@ def cite(run, args):
     ids = openalex.given_ids(args)
     entries = [{"key": raw, **identify(raw)} for raw in ids]
     add_dois(run, entries)
-    registry = registry_of(run, [entry["doi"] for entry in entries if entry.get("doi")], CITED) if args.style in STYLES else {}
+    registry = registry_of(run, [entry["doi"] for entry in entries if entry.get("doi")], CITED) if args.style in (*STYLES, "apa") else {}
     missing, used, out, written_as = [], set(), [], {}
 
     def one(entry):
@@ -2999,8 +3054,14 @@ def cite(run, args):
             doi = entry.get("doi")
             if args.style not in STYLES:
                 doi = doi or len(entry) > 1 and look_up(run, {kind: value for kind, value in entry.items() if kind != "key"}, []).get("doi")
-                return doi, doi and fetch(run, "doi", "/" + urllib.parse.quote(doi, safe="/"),
-                                          accept=f"text/x-bibliography; style={args.style}").decode("utf-8", "replace").strip()
+                if not doi:
+                    return doi, None
+                text = fetch(run, "doi", "/" + urllib.parse.quote(doi, safe="/"), accept=f"text/x-bibliography; style={args.style}").decode("utf-8", "replace").strip()
+                with suppress(Fail):  # only for a better year
+                    record = (registry.get(bare_doi(doi)) or registered(run, doi) or {}) if args.style == "apa" else {}
+                    if (date := issued(record)) != record.get("issued"):
+                        text = re.sub(rf"\({record['issued']['date-parts'][0][0]}\b[^()]*\)", f"({date['date-parts'][0][0]})", text, count=1)
+                return doi, text
             if not doi and len(entry) > 1:
                 record = unregistered(run, entry)
                 if not record["DOI"]:
@@ -3028,6 +3089,7 @@ def cite(run, args):
                 found = written(found, "ris")
             elif args.style != "csl":
                 found = untagged(found.replace("&Amp;", "&")).replace(" Portico. ", " ")  # doi.org capitalises the entity; Portico is an archive, not a publisher
+                found = re.sub(r"(?:\s|(?<=[a-z]{3}))\*(?=\. )", "", found)  # of a footnote
                 found = re.sub(r" \(, Eds?\.\)|\(Editors?\), ", "", found)  # of an editor without a name
             out.append(found)
             run.rows += 1
@@ -3041,9 +3103,7 @@ def cite(run, args):
 
 
 def keyed(text, used):
-    """A new entry with a readable key such as piwowar2018state, no markup, and a safe ampersand."""
-    text = html.unescape(re.sub(TAG, "", text))
-    text = re.sub(r"(?<!\\) & ", r" \& ", text)
+    """A new entry with a readable key such as piwowar2018state."""
     name = fresh_key((bibtex(re.sub(r"\{[^,]*,", "{x,", text, count=1)) or [{}])[0], used)
     return re.sub(r"\{[^,]*,", lambda _: "{" + name + ",", text, count=1)
 
