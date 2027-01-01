@@ -168,3 +168,15 @@ Both alarms are mistakes in the published lists. Names of journals are not compa
 | Three searches with 1,000 rows, at the same time instead of one after another | 22 | 12 |
 
 In the first four, "before" asked Crossref for lists and titles, "now" asks OpenAlex first. All answers were fresh.
+
+## One question with and without the skill
+
+On 2027-01-01 two agents of the same model answered "Do financial education programmes change financial behaviour, and why do the main studies disagree?" in a page, one with the skill and one with web search. The OpenAlex budget was used up. All 12 references of each answer exist as cited.
+
+| | With | Without |
+|---|---|---|
+| Tokens | 119,000 | 143,000 |
+| Seconds | 218 | 240 |
+| Calls of tools | 17 | 30 |
+
+Without the skill the answer had two newer articles, of 2023 and 2025. With it, one of these stood as its working paper of 2022, and `papers read` gave a wrong text, which the agent noticed. The quick way now has a search for the last three years, `papers check` knows the working papers of the World Bank, the IMF and the Fed, and `papers read` notes a text that holds neither title nor author at its start. Of 35 right-looking texts it noted one, the contents of another book. This is one question, so it shows weak places and not which way is better.

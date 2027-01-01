@@ -215,10 +215,9 @@ class Sources(BaseHTTPRequestHandler):
                                    for one in (one.rpartition("/")[2] for one in self.body["ids"])])
             if "title" in params["fields"]:
                 names = [one.rpartition("/")[2] for one in self.body["ids"]]
-                return self.reply([{"title": f"The paper with the name {name}", "year": 2019, "externalIds": {"DOI": f"10.1000/{name}"}}
-                                   if name != "c3" else None for name in names])
-            files = {"DOI:10.1000/s": f"http://{self.headers['Host']}/files/paper.pdf", "DOI:10.1000/t": "https://doi.org/10.1000/t"}
-            return self.reply([{"openAccessPdf": {"url": files[name]}} if name in files else None for name in self.body["ids"]])
+                files = {"s": f"http://{self.headers['Host']}/files/paper.pdf", "t": "https://doi.org/10.1000/t"}
+                return self.reply([{"title": f"The paper with the name {name}", "year": 2019, "externalIds": {"DOI": f"10.1000/{name}"},
+                                    "openAccessPdf": {"url": files.get(name, "")}} if name != "c3" else None for name in names])
         self.reply({"total": 1, "data": [
             {"title": TITLE, "year": 2019, "venue": "Journal", "citationCount": 9, "abstract": None, "authors": [{"name": "Joyce Berg"}],
              "externalIds": {"DOI": "10.1000/A", "PubMed": "11", "PubMedCentral": "5"}, "openAccessPdf": {"url": ""},
@@ -902,7 +901,7 @@ class PapersTest(unittest.TestCase):
     def test_the_text_of_an_earlier_version(self):
         self.server.works["10.1000/s"] = {**work(9, TITLE, "10.1000/s"), "type": "article", "locations": [
             {"is_oa": True, "version": "submittedVersion", "pdf_url": f"{self.base}/files/paper.pdf"}]}
-        with mock.patch.object(papers, "pdf_lines", lambda _: ["We asked."] * 200):
+        with mock.patch.object(papers, "pdf_lines", lambda _: ["Joyce Berg asked."] * 200):
             row, = self.rows("read", "10.1000/s", "--folder", self.folder / "out")
             self.assertIn("perhaps an earlier version", row["note"])
             with mock.patch.object(papers, "pdf_lines", lambda _: ["We asked."]):
@@ -1410,6 +1409,57 @@ class PapersTest(unittest.TestCase):
         for query in ("(a AND b", 'a AND "b', '"f(x" AND (growth'):
             with self.assertRaisesRegex(openalex.Fail, "not closed"):
                 papers.translate(query)
+
+    def test_the_text_of_another_document(self):
+        paper = {"title": "Financial Literacy, Financial Education, and Downstream Financial Behaviors", "authors": "Daniel Fernandes; John G. Lynch; +1"}
+        strange = ["Design of an educational strategy for Pereira", "Paula Grajales", "We asked people about their financial education."] * 40
+        self.assertTrue(papers.other_document(paper, strange))
+        for line in ("FINANCIAL LITERACY, FINANCIAL EDUCATION,", "J. G. Lynch and others"):  # a working paper can have another title
+            more = ["AND DOWNSTREAM FINANCIAL BEHAVIORS"] if line.isupper() else []
+            self.assertFalse(papers.other_document(paper, ["A cover page", line, *more, *strange]), line)
+        for unknown in ({}, {"title": "Trust", "authors": "Bo Li"}, {"title": paper["title"], "authors": ""}):
+            self.assertFalse(papers.other_document(unknown, strange))
+
+    def test_details_from_semantic_scholar(self):
+        known = {"title": TITLE, "year": 2019, "authors": [{"name": "Joyce Berg"}], "abstract": "We ask why people trust.", "openAccessPdf": {"url": ""}}
+        self.server.broken = {"/openalex": 404}
+        real = Sources.on_s2
+        with mock.patch.object(Sources, "on_s2", lambda handler, rest, params: handler.reply([known]) if rest == "paper/batch" else real(handler, rest, params)):
+            row = self.rows("read", "10.1000/closed", "--folder", self.folder)[0]
+        self.assertEqual(row["status"], "abstract only")
+        text = Path(row["file"]).read_text()
+        self.assertIn(f"# {TITLE}\n", text)
+        self.assertIn("We ask why people trust.", text)
+
+    def test_a_working_paper_by_its_series(self):
+        for kind, series in (("monograph", "Policy Research Working Papers"), ("journal-article", "IMF Working Papers"), ("report", ""),
+                             ("journal-article", "International Finance Discussion Paper"), ("journal-article", "Finance and Economics Discussion Series")):
+            self.assertTrue(papers.is_working_paper(crossref("10.1000/w", type=kind, **{"container-title": [series]})), series)
+        for series in ("Brookings Papers on Economic Activity", "Journal of Public Economics"):
+            self.assertFalse(papers.is_working_paper(crossref("10.1000/w", **{"container-title": [series]})), series)
+
+    def test_a_revised_working_paper_is_no_article(self):
+        fed = {"type": "journal-article", "container-title": ["Finance and Economics Discussion Series"]}
+        draft, revised = crossref("10.1000/feds.1", **fed), crossref("10.1000/feds.1r1", **fed)
+        self.server.namesakes = [revised, crossref("10.1000/article")]
+        self.server.broken = {"/openalex": 429}
+        self.assertEqual(papers.article_of(openalex.Run(), draft), "10.1000/article")
+        works = places(TITLE, ("10.1000/feds.1r1", "journal"), ("10.1000/article", "journal"))
+        works["locations"][0]["source"]["display_name"] = "Finance and Economics Discussion Series"
+        with mock.patch.object(papers, "search_titles", lambda *_: {"results": [works]}):
+            self.assertEqual(papers.article_of(openalex.Run(), draft), "10.1000/article")
+
+    def test_a_reference_to_the_working_paper_itself(self):
+        self.server.lines = [crossref("10.1000/feds.1", type="journal-article", **{"container-title": ["Finance and Economics Discussion Series"]})]
+        self.server.broken = {"/openalex": 429}
+        for journal, told in (("Finance and Economics Discussion Series", False), ("Journal of Trust", True)):
+            bib = self.file("a.bib", f"@article{{a, title={{{TITLE}}}, author={{Berg, Joyce}}, journal={{{journal}}}, year={{1990}}, volume={{7}}}}")
+            row, = self.rows("check", bib, "--fresh", code=1)
+            self.assertEqual("the match is a working paper" in row["notices"], told, row)
+
+    def test_a_text_in_another_script(self):
+        paper = {"title": "Financial Literacy of the Population of Russia", "authors": "Olga Kuzina"}
+        self.assertFalse(papers.other_document(paper, ["\u041a\u0443\u0437\u0438\u043d\u0430 \u041e.\u0415.", "\u0424\u0438\u043d\u0430\u043d\u0441\u043e\u0432\u0430\u044f \u0433\u0440\u0430\u043c\u043e\u0442\u043d\u043e\u0441\u0442\u044c (HSE)"] * 50))
 
     # similar
 

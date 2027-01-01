@@ -526,6 +526,13 @@ class OpenAlexTest(unittest.TestCase):
         self.run_cli("list", "works", "--sample", "5", "--log", str(log))
         self.assertNotIn("None", log.read_text(encoding="utf-8"))
 
+    def test_a_used_up_budget_in_few_words(self):
+        self.server.failures = [(429, {"error": "insufficient_credits", "message": "Insufficient budget. This request costs $0.002 but you only have $0 remaining. "
+                                                "Resets at 07:14 UTC. Need more? Add funds at https://openalex.org/pricing"}, {})]
+        with self.assertRaises(openalex.Fail) as caught:
+            openalex.call(openalex.Run(), "/works", {"filter": "doi:1"})
+        self.assertEqual(str(caught.exception), "HTTP 429: too little of the OpenAlex budget of the day is left. Resets at 07:14 UTC")
+
     def test_a_cut_answer(self):
         packed = openalex.gzip.compress(b'{"results": []}' * 50)
         for code in (200, 500):

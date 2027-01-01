@@ -217,6 +217,8 @@ def call(run, path, params=None, body=None):
                     raw = gzip.decompress(raw)
             message, reason = explain(raw)
             spent = reason in ("daily_budget", "insufficient_credits", "not_enough_credits")
+            if resets := spent and re.search(r"Resets at [^.]*", message):  # the message of the server names prices and a shop
+                message = f"too little of the OpenAlex budget of the day is left. {resets[0]}"
             retry = error.code == 429 and not spent or error.code >= 500 and reason != "query_timeout"
             problem = Fail(f"HTTP {error.code}: {message}", error.code)
             after = error.headers.get("Retry-After") or ""  # seconds, or a date

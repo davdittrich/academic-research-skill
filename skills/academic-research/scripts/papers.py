@@ -1881,11 +1881,14 @@ def without_text(found):
 
 
 def add_s2_texts(run, found, folder):
-    """Try the open copies that Semantic Scholar knows, asked for in one request for up to 500 papers."""
+    """Try the open copies that Semantic Scholar knows, and take the abstracts; one request for up to 500 papers."""
     missing = without_text(found)
 
     def add(one):
-        link = links.get(one["paper"]["doi"]) or ""
+        row = known.get(one["paper"]["doi"], {})
+        for name in ("title", "year", "authors", "abstract"):
+            one["paper"][name] = one["paper"].get(name) or row.get(name)
+        link = row.get("oa_url") or ""
         if link and "doi.org/" not in link:
             part = {"links": [link], "scan": one["paper"].get("scan")}
             one["route"], one["lines"] = full_text(run, part, folder, one["name"], one["troubles"])
@@ -1893,15 +1896,15 @@ def add_s2_texts(run, found, folder):
                 if part.get(note):
                     one["paper"].setdefault(note, part[note])
 
-    links = {}
+    known = {}
     for batch in openalex.chunks(missing, 500):
         dois = list(dict.fromkeys(one["paper"]["doi"] for one in batch))
         try:
-            answer = s2_batch(run, dois, "openAccessPdf")
+            answer = s2_batch(run, dois, S2_FIELDS)
         except Fail as problem:
             run.warn(f"Semantic Scholar was not asked for open copies: {problem}")
             break
-        links.update((doi, ((paper or {}).get("openAccessPdf") or {}).get("url")) for doi, paper in zip(dois, answer))
+        known.update((doi, s2_row(paper)) for doi, paper in zip(dois, answer) if paper)
     with ThreadPoolExecutor(8) as workers:
         list(workers.map(add, missing))
 
@@ -1946,6 +1949,15 @@ def add_working_papers(run, found):
     titles_ahead(run, [untagged(one["paper"].get("title")) for one in missing])
     with ThreadPoolExecutor(4) as workers:
         list(workers.map(add, missing))
+
+
+def other_document(paper, lines):
+    """Is neither the title nor an author at the start of the text? Repositories file a few texts under the DOI of another paper."""
+    start, title = " ".join(lines)[:6000], key((paper.get("title") or "").split(":")[0])
+    names = [name.split()[-1] for name in (paper.get("authors") or "").split("; ") if name and name[0] != "+"]
+    if title.isascii() and len(re.findall("[a-zA-Z]", start)) < len(re.findall(r"[^\W\d_]", start)) / 2:
+        return False  # the indexes translate the title of a Russian or Chinese paper
+    return bool(names) and len(title) >= 15 and title not in key(start) and not any(has_name(start, name) for name in names)
 
 
 def read(run, args):
@@ -1993,6 +2005,8 @@ def read(run, args):
         words = sum(len(line.split()) for line in lines)
         if lines and words < 300:
             row["note"] = "very little text: probably a scan or a cover page"
+        if lines and (route or "").startswith(("PDF", "CORE")) and other_document(paper, lines):
+            row["note"] = "; ".join(filter(None, [row["note"], "title and authors are not at the start of this text: perhaps another document, look before you use it"]))
         if lines and paper.get("text_note"):
             row["note"] = "; ".join(filter(None, [row["note"], paper["text_note"]]))
         if lines and paper.get("other_version") and route == "PMC":
@@ -2098,9 +2112,16 @@ def quotes(run, args):
                 break
             first = at if first is None else first
             at += len(part)
-        verdict = ("more cells than columns: put quotation marks around a text with a comma" if any(entry.get(None) or ()) else "no such file" if not path else "too short" if len(re.findall(r"[\u3040-\u9fff]|\S+", quote)) < 4 else
-                   "missing" if at < 0 or first is None else "found")
-        there, claim = {**figures(quote), **figures(quote, True), **figures(MINUS.sub(r"\1-", quote))}, re.sub(r"(?<![\d.,])\d+\([a-zA-Z]\)", "", entry.get("claim") or "")  # 401(k) is a name
+        if any(entry.get(None) or ()):
+            verdict = "more cells than columns: put quotation marks around a text with a comma"
+        elif not path:
+            verdict = "no such file"
+        elif len(re.findall(r"[\u3040-\u9fff]|\S+", quote)) < 4:
+            verdict = "too short"
+        else:
+            verdict = "missing" if at < 0 or first is None else "found"
+        there = {**figures(quote), **figures(quote, True), **figures(MINUS.sub(r"\1-", quote))}
+        claim = re.sub(r"(?<![\d.,])\d+\([a-zA-Z]\)", "", entry.get("claim") or "")  # 401(k) is a name
         other = min(([number for value, number in figures(claim, way).items() if value not in there] for way in (True, False)), key=len)
         if verdict == "found" and other:
             verdict = f"number not in quote: {' '.join(other)}"
@@ -2385,15 +2406,16 @@ def titled(run, title):
     asked = asked_title(title)
     records = []
     for work in run.titles[key(asked)] if key(asked) in run.titles else search_titles(run, [asked], 10)["results"]:
-        record = {"title": work["display_name"], "issued": {"date-parts": [[work["publication_year"]]]}, "is_retracted": work.get("is_retracted"), "citations": work.get("cited_by_count") or 0,
+        record = {"title": work["display_name"], "issued": {"date-parts": [[work["publication_year"]]]},
+                  "is_retracted": work.get("is_retracted"), "citations": work.get("cited_by_count") or 0,
                   "author": [{"family": openalex.name(a, "author").split()[-1]} for a in work["authorships"] if openalex.name(a, "author")]}
         kinds = {}
         for place in sorted(work.get("locations") or [], key=lambda place: (place.get("source") or {}).get("type") not in ("journal", "conference")):
             kind = {"journal": "journal-article", "conference": "proceedings-article", "repository": "posted-content"}.get((place.get("source") or {}).get("type"))
             if doi := identify(place.get("landing_page_url") or "").get("doi"):
-                kinds.setdefault(doi, work["type"] if work["type"] in ("dataset", *CONTAINERS) else kind or work["type"])
-        kinds = kinds or {bare_doi(work["doi"]): work["type"]}
-        records += [{**record, "DOI": doi, "type": kind} for doi, kind in kinds.items()]
+                kinds.setdefault(doi, (work["type"] if work["type"] in ("dataset", *CONTAINERS) else kind or work["type"], openalex.name(place, "source") or ""))
+        kinds = kinds or {bare_doi(work["doi"]): (work["type"], "")}
+        records += [{**record, "DOI": doi, "type": kind, "container-title": source} for doi, (kind, source) in kinds.items()]
     return records
 
 
@@ -2599,11 +2621,15 @@ def in_journal(entry):
 
 def book(run, entry):
     """The record of a book with this title and author in Open Library, which knows the years of its editions; the nearest when it has several."""
-    author = surname(given_first(re.split(r"\s+and\s+", entry["author"])[0])) if entry.get("author") else (re.match(r"[^\W\d_][^,(.&]+?(?=,|\s[A-Z]{1,3}[.,])", entry.get("raw") or "") or [""])[0]
+    if entry.get("author"):
+        author = surname(given_first(re.split(r"\s+and\s+", entry["author"])[0]))
+    else:
+        author = (re.match(r"[^\W\d_][^,(.&]+?(?=,|\s[A-Z]{1,3}[.,])", entry.get("raw") or "") or [""])[0]
     cited, found = re.search(r"\b(?:1[5-9]|20)\d\d\b", entry.get("year") or entry.get("date") or entry.get("raw") or ""), []
     for part in title_parts(entry) if author else ():
         main, _, more = map(str.strip, part.partition(":"))
-        for one in fetch_json(run, "openlibrary", "", {"title": main, "author": author, "fields": "title,subtitle,author_name,first_publish_year,publish_year", "limit": 20}, needs="docs")["docs"]:
+        asked = {"title": main, "author": author, "fields": "title,subtitle,author_name,first_publish_year,publish_year", "limit": 20}
+        for one in fetch_json(run, "openlibrary", "", asked, needs="docs")["docs"]:
             names, title = one.get("author_name") or [], ": ".join(filter(None, [one["title"], one.get("subtitle")]))
             if key(title.split(":")[0]) == key(main) and has_name(" ".join(names[:1]), author):
                 year = int(cited[0]) if cited and int(cited[0]) in (one.get("publish_year") or []) else one.get("first_publish_year")
@@ -2684,9 +2710,13 @@ def date_of(update):
     return "-".join(f"{part:02}" for part in parts[0] if part)
 
 
+SERIES = re.compile(r"\b(?:working|discussion) (?:papers?|series)\b", re.I)
+
+
 def is_working_paper(record):
     doi = bare_doi(record.get("DOI"))
-    return (record.get("type") in ("posted-content", "report", "report-component") or doi.startswith("10.2139/")  # SSRN, as journal articles
+    series = untagged(first(record.get("container-title")))  # the World Bank registers them as books, the IMF as articles
+    return (bool(SERIES.search(series)) or record.get("type") in ("posted-content", "report", "report-component") or doi.startswith("10.2139/")  # SSRN, as journal articles
             or "arxiv" in identify(doi))
 
 
@@ -2712,7 +2742,7 @@ def namesake(run, record, wanted):
             if asked != title:
                 break
             found = fetch_json(run, "crossref", "", {"query.title": asked[:300], "query.author": known["names"][0], "rows": 10,
-                                                     "select": "DOI,type,title,subtitle,author,issued,published"})["message"]["items"]
+                                                     "select": "DOI,type,title,subtitle,author,issued,published,container-title"})["message"]["items"]
         for one in sorted(found, key=lambda one: bare_doi(one["DOI"]).startswith("10.2139/")):  # SSRN last: it refuses programs
             if wanted(one) and same(facts(one)) and bare_doi(one["DOI"]) != bare_doi(record.get("DOI")):
                 return bare_doi(one["DOI"])
@@ -2843,9 +2873,14 @@ def check(run, args):
         by_title = not entry.get("doi") and not paper
         if by_title and {"year", "first author"} <= {*wrong} and key(known["title"].split(":")[0]) not in key(entry.get("raw") or entry.get("title")):
             return {**dict.fromkeys(row, ""), "input": entry["key"], "verdict": "not found"}  # a similar title by others
-        found = ["perhaps a review of the cited book"] if by_title and "first author" in wrong and not in_journal(entry) and "book" not in record.get("type", "").replace("book-review", "") else []
-        found += ["the match is a working paper, not the cited article"] if by_title and wrong and is_working_paper(record) and in_journal(entry) else []
-        found += ["Open Library has the main title only: look for the subtitle"] if record.get("main_only") else []
+        found = []
+        if by_title and "first author" in wrong and not in_journal(entry) and "book" not in record.get("type", "").replace("book-review", ""):
+            found.append("perhaps a review of the cited book")
+        if by_title and wrong and is_working_paper(record) and in_journal(entry) and not SERIES.search(
+                " ".join(entry.get(field) or "" for field in ("journal", "journaltitle", "raw"))):
+            found.append("the match is a working paper, not the cited article")
+        if record.get("main_only"):
+            found.append("Open Library has the main title only: look for the subtitle")
         found += notices(record) + (["marked as retracted"] if not doi and (paper.get("is_retracted") or record.get("is_retracted")) else [])
         if known["mark"] and not any("retraction" in text for text in found):
             found.append(f"the registry has the title as {known['mark']}")
@@ -2888,7 +2923,8 @@ def check(run, args):
             registry[doi] = registered(run, doi)
 
     def without_article(doi, record):
-        return is_working_paper(record) and not (record.get("relation") or {}).get("is-preprint-of") and not articles.get(doi) and bare_doi((works.get(doi) or {}).get("doi")) in ("", doi)
+        linked = (record.get("relation") or {}).get("is-preprint-of") or articles.get(doi)
+        return is_working_paper(record) and not linked and bare_doi((works.get(doi) or {}).get("doi")) in ("", doi)
 
     def found_ahead(entry):
         return found_by_title(run, entry, [part for part in title_parts(entry) if key(asked_title(part)) in run.titles])
@@ -2909,7 +2945,8 @@ def check(run, args):
         registry.update(registry_of(run, [doi for doi in found if doi not in registry], CHECKED))
         with suppress(Fail):
             marks([doi for doi in dict.fromkeys(found) if doi not in works])
-        left = sum(not record or bool(compare(entry, facts(record))) for entry, record in ahead) + sum(registry.get(bare_doi(entry.get("doi")), True) is None for entry in entries)
+        left = sum(not record or bool(compare(entry, facts(record))) for entry, record in ahead)
+        left += sum(registry.get(bare_doi(entry.get("doi")), True) is None for entry in entries)
         if left >= 20:
             tell(f"{left} references need a search in Crossref, which answers one at a time: up to {math.ceil(left / 40)} min. "
                  "If the command is stopped, run it again: it goes on from the saved answers.")
@@ -3028,11 +3065,19 @@ def written(row, style):
         lines = [("TY", ris), *people, ("TI", row.get("title")), ("T2", within), ("PY", year), ("VL", row.get("volume")), ("IS", row.get("issue") or row.get("number")),
                  ("SP", start), ("EP", end), ("PB", row.get("publisher")), ("SN", row.get("ISBN") or row.get("ISSN")), ("DO", row.get("DOI")), ("UR", row.get("URL"))]
         return "\n".join(f"{tag}  - {value}" for tag, value in lines if value) + "\nER  - \n"
-    people = {role: " and ".join(f"{{{escaped(next(iter(name.values())))}}}" if "literal" in name or len(name) == 1 else escaped(", ".join(f"{{{part}}}" if "," in part else part for part in (name.get("family"), name.get("suffix"), name.get("given")) if part))
-                                 for name in row.get(role, [])) for role in ("author", "editor")}
-    fields = {**people, "title": shielded(escaped(row.get("title", ""))), {"article": "journal", "inproceedings": "booktitle", "incollection": "booktitle"}.get(bib, "howpublished"): escaped(within),
-              "volume": escaped(row.get("volume", "")), "number": escaped(row.get("issue") or row.get("number", "")), "pages": escaped(re.sub(r"(?<=\w)[-\u2013](?=\w)", "--", pages)), "year": year,
-              {"techreport": "institution", "phdthesis": "school", "misc": "publisher" if within else "howpublished"}.get(bib, "publisher"): escaped(row.get("publisher", "")),
+
+    def person(name):
+        if "literal" in name or len(name) == 1:  # in braces an institution stays one name
+            return f"{{{escaped(next(iter(name.values())))}}}"
+        parts = filter(None, (name.get("family"), name.get("suffix"), name.get("given")))
+        return escaped(", ".join(f"{{{part}}}" if "," in part else part for part in parts))
+
+    place = {"article": "journal", "inproceedings": "booktitle", "incollection": "booktitle"}.get(bib, "howpublished")
+    maker = {"techreport": "institution", "phdthesis": "school", "misc": "publisher" if within else "howpublished"}.get(bib, "publisher")
+    fields = {**{role: " and ".join(map(person, row.get(role, []))) for role in ("author", "editor")},
+              "title": shielded(escaped(row.get("title", ""))), place: escaped(within),
+              "volume": escaped(row.get("volume", "")), "number": escaped(row.get("issue") or row.get("number", "")),
+              "pages": escaped(re.sub(r"(?<=\w)[-\u2013](?=\w)", "--", pages)), "year": year, maker: escaped(row.get("publisher", "")),
               "isbn": row.get("ISBN"), "doi": row.get("DOI"), "url": row.get("URL")}
     return f"@{bib}{{x,\n" + ",\n".join(f"  {field}={{{value}}}" for field, value in fields.items() if value) + "\n}"
 
