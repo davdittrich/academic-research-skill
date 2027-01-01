@@ -96,7 +96,7 @@ So the agent reads full abstracts. The labels come from reading full texts, so m
 
 ## Reading
 
-- Numbers in `papers quotes`: two papers write `8,5%` and `191 000`. Of 782 numbers in them, written in the English way in a claim, 685 passed before and all 782 now. Of 21,537 numbers with one wrong digit, 457 passed before and 465 now: the same sentence holds the other number too.
+- Numbers in `papers quotes`, in 77 English papers and 119 others, most with decimal commas: all 11,904 decimals such as `8,5` pass as 8.5. Of 440 pairs of numbers such as `[3,5]` and `F(1,24)`, 61 still pass as one decimal; all 440 did before `figures` kept them apart. A rule that reads the notation of each paper lost 320 correct decimals.
 - In 19 papers with both, the parts on methods and results held 38% of the words (median).
 - Three or more sections were listed for 45 of 53 texts from PDF files or CORE, and for 17 of 22 that were not used to write the rules.
 - NEP: of 24 papers from five reports, 8 were in neither EconBiz nor Crossref. Of 12 papers, `papers read` read 11.

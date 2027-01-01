@@ -1912,6 +1912,7 @@ def essence(text):
 def figures(text, continental=False):
     """The numbers written in digits. A name such as COVID-19 or CO2 holds none, and 2-5 is a range."""
     text = re.sub(r"[\u2010-\u2015\u2212]", "-", unicodedata.normalize("NFKC", text))
+    text = re.sub(r"((?:\[|\bF\d? ?\()\d+)[, ](?=\d+[\])])", r"\1; ", text)  # [3,5] and F(1,24) hold two numbers
     if continental:  # 191 000 is 191000 and 8,5 is 8.5, but 12,345 stays English and 8,5,3 a list
         text = re.sub(r"(?<![\w.,])[1-9]\d{0,2}(?:[ '\u2019]\d{3})+(?!\d)", lambda match: re.sub(r"\D", "", match[0]), text)
         text = re.sub(r"(?<![\w.,])(0?|\d+(?!,\d{3}(?!\d))),(?=\d+(?![.,]?\d))", r"\1.", text)

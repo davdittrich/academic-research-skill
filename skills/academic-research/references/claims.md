@@ -17,7 +17,7 @@ For a text by anyone. Run `papers check` on the bibliography first: it shows whe
 | `not there` | The full text does not speak about it. Leave `quote` empty |
 | `not checked` | No full text. An abstract can support a sentence, but not show that the paper lacks it |
 
-4. Run `papers quotes claims.csv`. Rows without a quote or a file fail; that is right for the last two verdicts. It also names a number written as a word or as `191.000`: compare those yourself.
+4. Run `papers quotes claims.csv`. Rows without a quote or a file fail; that is right for the last two verdicts. It also names a number written as a word or as `191.000`: compare those yourself. If it names another number, look in the paper: copy a longer quote if the number is there, else the verdict cannot be `supports`. Keep the row and the number of the sentence. `found` can be wrong where two numbers stand together: `table 3 500` passes for 3,500, and a citation `(3,5)` for 3.5. Check such quotes yourself in every table.
 5. Report the problems first: the sentence, the quote, and words that the paper supports. Then the other sentences with their limits. Change the text only when the user asks for it.
 
 ## What speaks for and against a claim?
@@ -34,7 +34,7 @@ Then steps 5, 6 and 9 of the [review](../SKILL.md#review-the-literature) for the
 
 ## Show the balance
 
-All rows of one balance have the same sentence in `claim`, the one you test. `finding` says how the result of the paper stands to it; the result itself goes into `result`.
+All rows of one balance have the same sentence in `tested`. `claim` holds what each paper found, not that sentence.
 
 - One line for each finding: the studies, their methods and sample sizes, the sources.
 - Count studies, not papers. A review and the studies in it do not both count.

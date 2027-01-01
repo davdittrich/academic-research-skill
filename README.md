@@ -138,7 +138,7 @@ For a full review the agent follows ten steps. Each one ends with a condition th
 3. **Screen in order.** The agent judges title and abstract. The ranking learns from the marks, an idea known from ASReview (van de Schoot et al., 2021), but uses a simple formula instead of a trained classifier.
 4. **Follow citations** in rounds until a round adds nothing, a method known as snowballing (Wohlin, 2014; Hirt et al., 2023).
 5. **Read** the methods and results, and the key papers in full.
-6. **Write an evidence table** with one row for each claim and a quote copied word by word.
+6. **Write an evidence table** with one row for each result of a paper and a quote copied word by word.
 7. **Look for the opposite**: null results and failed replications.
 8. **Write** from the evidence table only.
 9. **Check** the bibliography and each statement against its quote.

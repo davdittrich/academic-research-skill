@@ -980,13 +980,28 @@ class PapersTest(unittest.TestCase):
                  ("8, 5 and 3 but not 8.5 or 5.3", "see the items 8,5,3 of it"): "number not in quote: 8.5 5.3",
                  ("3 and 500 in 2019", "table 3 500 people in 2019 300"): "found",
                  ("table 3 500 people", "we see 500 in table 3 there"): "found",
-                 ("201,930 or 2,019,300", "we asked in 2019 300 people"): "number not in quote: 201,930 2,019,300"}
+                 ("201,930 or 2,019,300", "we asked in 2019 300 people"): "number not in quote: 201,930 2,019,300",
+                 ("3.5, 1.24, 1,176 or 140,190", "samples [3,5] F(1,24) F1 (1,176) [140 190]"): "number not in quote: 3.5 1.24 1,176 140,190",
+                 ("F(1, 176) = 2.9", "there was F(1,176) = 2.9 in it"): "found",
+                 ("8.5% and 1.31 to 2.68", "it was (8,5 %) and [1,31-2,68] there"): "found"}
         (self.folder / "a.txt").write_text("\n".join(quote for _, quote in cases))
         table = self.folder / "evidence.csv"
         with table.open("w", newline="") as stream:
             csv.writer(stream).writerows([("file", "claim", "quote"), *(("a.txt", *case) for case in cases)])
         self.assertEqual([row["verdict"] for row in self.rows("quotes", table, code=1)], list(cases.values()))
-        self.assertIn("9 of 21 quotes", self.err)
+        self.assertIn("10 of 24 quotes", self.err)
+
+    def test_studies_with_other_numbers_pass(self):
+        """A balance tests one sentence. `quotes` compares `claim`, so the sentence has its own column."""
+        columns = re.search(r"`(id,[\w,]*\bquote,file[\w,]*)`", (SKILL / "SKILL.md").read_text(encoding="utf-8"))[1].split(",")
+        (self.folder / "a.txt").write_text("Payment cut donations by 10% here.\nPayment cut donations by 3% overall.\n")
+        table = self.folder / "evidence.csv"
+        with table.open("w", newline="") as stream:
+            writer = csv.DictWriter(stream, columns)
+            writer.writeheader()
+            for quote in ("Payment cut donations by 10% here", "Payment cut donations by 3% overall"):
+                writer.writerow({"tested": "Payment cuts donations by 10%", "claim": quote, "quote": quote, "file": "a.txt"})
+        self.assertEqual([row["verdict"] for row in self.rows("quotes", table)], ["found", "found"])
 
     # check
 
