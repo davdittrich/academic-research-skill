@@ -2,7 +2,7 @@
 
 ## Do cited papers support a text?
 
-For a text by anyone. Run `papers check` on the bibliography first: it shows whether the papers exist and are right, not what they say.
+For a text by anyone. Run `papers check` on the bibliography first: it shows whether the papers exist and are right, not what they say. Read a correction that it names: the numbers can differ from those in the article.
 
 1. Write `claims.csv`, one row for each sentence and each paper that it cites: `id,claim,quote,file,verdict,reason`. Copy into `claim` the part of the sentence that this paper is cited for, without the year or number of the citation.
 2. Run `papers read`. Look for the passage in the results and tables, not only in the abstract, and copy it into `quote`, also when it says something else. For each number, find what it is a share or a mean of: two right numbers can have different bases.

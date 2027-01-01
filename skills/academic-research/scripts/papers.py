@@ -247,6 +247,8 @@ def bare_doi(text):
     text = text or ""
     if text.startswith("http"):
         text = re.sub(r"(10\.\d{4,9}/[^\s?#&]*)[?#&]\S*", r"\1", text)  # what follows the DOI in an address
+        text = re.sub(r"(10\.\d{4,9}/\S+?)(?:/(?:full|abstract|e?pdf|html|meta))+/?$", r"\1", text)
+        text = re.sub(r"^(https?://(?:academic\.oup\.com/.*10\.\d{4,9}/.+(?=/\d+$)|link\.springer\.com/.+(?=\.pdf$))).*", r"\1", text)  # a number, or the kind of file
     found = re.search(DOI, urllib.parse.unquote(text))
     if not found:
         return ""
@@ -331,6 +333,11 @@ def has_name(text, name):
     return False
 
 
+def has_author(text, name):
+    """A registry can hold the whole name in place of the family name."""
+    return has_name(text, name) or " " in name and has_name(text, name.split()[-1])
+
+
 def spelled(text):
     return unicodedata.normalize("NFC", text).lower().translate(SPELLED)
 
@@ -353,6 +360,11 @@ def people(names):
 
 # ---------------------------------------------------------------- search
 
+def together(token):
+    """A word with a hyphen as a phrase, else most sources search for COVID and 19."""
+    return f'"{token}"' if "-" in token and token[0] != '"' else token
+
+
 def translate(query, term=str, negation="NOT"):
     """Write the query for one source: `term` marks each word or phrase, and side by side means AND."""
     out = []
@@ -363,6 +375,7 @@ def translate(query, term=str, negation="NOT"):
             out.pop()
         if token not in ("AND", "OR", "NOT", ")") and out and out[-1] not in ("AND", "OR", negation, "("):
             out.append("AND")
+        token = token if "*" in token else together(token)  # no star works in a phrase
         out.append(negation if token == "NOT" else token if token in ("AND", "OR", "(", ")") else term(token))
     if query.count('"') % 2 or query.count("(") != query.count(")"):
         raise Fail("a quotation mark or a bracket is not closed")
@@ -425,23 +438,25 @@ def from_pubmed(run, query, own, since, until, limit):
     for start in range(0, len(found["idlist"]), 200):
         ids = ",".join(found["idlist"][start:start + 200])
         answer = fetch(run, "pubmed", "/efetch.fcgi", {"db": "pubmed", "id": ids, "retmode": "xml"})
-        rows += map(pubmed_row, parse_xml(answer, "pubmed").findall("PubmedArticle"))
+        rows += [pubmed_row(node) for node in parse_xml(answer, "pubmed") if node.tag in ("PubmedArticle", "PubmedBookArticle")]
     return asked, int(found["count"]), rows
 
 
 def pubmed_row(article):
+    """A PubmedArticle, or a PubmedBookArticle: a report or a chapter."""
+    book = article.find("BookDocument")
+    record, paper = (article.find("MedlineCitation"), article.find("MedlineCitation/Article")) if book is None else (book, book)
     ids = {node.get("IdType"): (node.text or "").strip()
-           for node in article.findall("PubmedData/ArticleIdList/ArticleId")}
-    paper = article.find("MedlineCitation/Article")
-    dates = [plain(paper.find(path)) for path in ("Journal/JournalIssue/PubDate", "ArticleDate")]
+           for node in article.findall("PubmedData/ArticleIdList/ArticleId") + paper.findall("ArticleIdList/ArticleId")}
+    dates = [plain(paper.find(path)) for path in ("Journal/JournalIssue/PubDate", "ArticleDate", "Book/PubDate")]
     year = re.search(r"\b(1[6-9]|20)\d\d", " ".join(dates))
-    kinds = [plain(node) for node in paper.findall("PublicationTypeList/PublicationType")]
+    kinds = [plain(node) for node in paper.findall("PublicationTypeList/PublicationType") + paper.findall("PublicationType")]
     sections = [": ".join(filter(None, [node.get("Label"), plain(node)])) for node in paper.findall("Abstract/AbstractText")]
     authors = [plain(a.find("CollectiveName")) or f"{plain(a.find('ForeName'))} {plain(a.find('LastName'))}"
-               for a in paper.findall("AuthorList/Author")]
-    return {"title": plain(paper.find("ArticleTitle")), "year": year and int(year[0]), "authors": people(authors),
-            "source": plain(paper.find("Journal/Title")), "type": "; ".join(kinds[:3]).lower(),
-            "doi": bare_doi(ids.get("doi")), "pmid": plain(article.find("MedlineCitation/PMID")),
+               for a in paper.findall("AuthorList/Author") or paper.findall("Book/AuthorList/Author")]
+    return {"title": plain(paper.find("ArticleTitle")) or plain(paper.find("Book/BookTitle")), "year": year and int(year[0]), "authors": people(authors),
+            "source": plain(paper.find("Journal/Title")) or plain(paper.find("Book/Publisher/PublisherName")), "type": "; ".join(kinds[:3]).lower(),
+            "doi": bare_doi(ids.get("doi")), "pmid": plain(record.find("PMID")),
             "pmcid": pmcid(ids.get("pmc")), "is_retracted": "Retracted Publication" in kinds,
             "abstract": " ".join(sections)}
 
@@ -477,8 +492,7 @@ def europepmc_row(record):
 
 
 def from_arxiv(run, query, own, since, until, limit):
-    asked = own or translate(query, lambda term: "all:" + (term if term[0] == '"' or "-" not in term else f'"{term}"'),
-                             "ANDNOT")
+    asked = own or translate(query, lambda term: "all:" + together(term), "ANDNOT")
     if since or until:
         asked = f"({asked}) AND submittedDate:[{since or 1991}01010000 TO {until or 2100}12312359]"
     feed = parse_xml(fetch(run, "arxiv", "", {"search_query": asked, "max_results": limit}), "arxiv")
@@ -535,8 +549,7 @@ def from_eric(run, query, own, since, until, limit):
 
 def from_s2(run, query, own, since, until, limit):
     signs = {"AND ": "+ ", "OR ": "| ", "NOT ": "-"}
-    asked = own or re.sub(r'"[^"]*"|(?<![^\s(])(?:AND|OR|NOT) ', lambda m: signs.get(m[0], m[0]),
-                          translate(query, lambda term: term if term[0] == '"' or "-" not in term else f'"{term}"'))
+    asked = own or re.sub(r'"[^"]*"|(?<![^\s(])(?:AND|OR|NOT) ', lambda m: signs.get(m[0], m[0]), translate(query, together))
     params = {"query": asked, "sort": "citationCount:desc",  # its default order is by paper number
               "fields": S2_FIELDS}
     if since or until:
@@ -731,7 +744,7 @@ def crossref_row(record):
     known = facts(record)
     names = [" ".join(filter(None, [name.get("given"), name.get("family") or name.get("name")])) for name in record.get("author") or []]
     return {"title": known["full"], "year": next(iter(known["years"]), None), "authors": people(names),
-            "source": untagged(first(record.get("container-title"))), "type": (record.get("type") or "").replace("-", " "),
+            "source": book_or_journal(record), "type": (record.get("type") or "").replace("-", " "),
             "cited_by_count": record.get("is-referenced-by-count"), **identify(record["DOI"]), "abstract": untagged(record.get("abstract"))}
 
 
@@ -915,9 +928,9 @@ def screened(run, args):
     lists = []
     for file in args.files:
         rows = table(file, "id", "title")
-        for row in rows:  # a file holds text only
-            row.update(year=int(row.get("year") or 0) or None, cited_by_count=int(row.get("cited_by_count") or 0),
-                       is_retracted=row.get("is_retracted") == "True")
+        for row in rows:  # a file holds text only; other programs write 2001.0 and TRUE
+            row.update(year=int(float(row.get("year") or 0)) or None, cited_by_count=int(float(row.get("cited_by_count") or 0)),
+                       is_retracted=(row.get("is_retracted") or "").lower() == "true")
         lists.append((Path(file).stem, rows))
     marks = {}
     if args.marks and Path(args.marks).exists():
@@ -928,12 +941,18 @@ def screened(run, args):
             marks.pop(name, None)  # the last mark of a paper counts, at its place
             marks[name] = mark, (entry.get("reason") or "").strip()
     names = {name: name for name in marks}  # every identifier of a marked paper: a later search can give it another id
+    place = {name: n for n, name in enumerate(marks)}
+
+    def last(given):
+        return max(given, key=place.get, default=None)
+
     for row in (row for _, rows in lists for row in rows):
-        for mark in numbers(row) & marks.keys():
-            names.update(dict.fromkeys(numbers(row), mark))
+        if given := numbers(row) & marks.keys():
+            names.update(dict.fromkeys(numbers(row), last(given)))
     papers = merge(lists)
-    marked = [next((names[name] for name in sorted(numbers(row)) if name in names), None) for row in papers]
-    if lost := marks.keys() - set(marked):
+    marked = [last({names[name] for name in numbers(row) & names.keys()}) for row in papers]
+    there = {name for row in papers for name in numbers(row)}
+    if lost := {name for name in marks if name not in there and names[name] not in marked}:
         run.warn(f"marked, but not in the files: {' '.join(sorted(lost))}")
     return papers, marks, marked
 
@@ -1362,7 +1381,8 @@ def export_rows(records, file):
         return {"title": untagged(value("TI", "T1", "title")), "year": year and int(year[0]),
                 "authors": people(map(given_first, filter(None, record.get("FAU") or record.get("AU") or record.get("A1") or []))),
                 "source": value("JF", "T2", "JO", "JT", "TA", "journal", "journaltitle", "booktitle"), "type": value("PT", "TY", "M3").lower(),
-                **identify(bare_doi(value("DO", "doi") or numbers)), "pmid": value("PMID", "pmid"), "pmcid": pmcid("/" + value("PMC")),
+                "pmid": value("PMID", "pmid"), "pmcid": pmcid("/" + value("PMC")),
+                **next(filter(None, map(identify, (bare_doi(value("DO", "doi") or numbers), value("UR", "url"), value("eprint")))), {}),
                 "oa_url": value("UR", "url"), "abstract": untagged(value("AB", "N2", "abstract")),
                 "volume": value("VL", "VI"), "pages": value("SP", "PG")}
 
@@ -1802,14 +1822,14 @@ def add_core_texts(run, found):
 
 
 def add_working_papers(run, found):
-    """For an article without any address of an open copy: the address of its working paper, for the user to open."""
+    """For an article that no program could open: the DOI of its working paper."""
     def add(one):
         paper = one["paper"]
         names = [{"family": name.split()[-1]} for name in (paper.get("authors") or "").split("; ") if name and name[0] != "+"]
         with suppress(Fail):  # only a hint
             paper["working_paper"] = namesake(run, {"DOI": paper["doi"], "title": paper.get("title"), "author": names}, is_working_paper)
 
-    missing = [one for one in without_text(found) if not one["paper"].get("by_hand") and not one["troubles"]]
+    missing = [one for one in without_text(found) if not one["troubles"]]
     titles_ahead(run, [untagged(one["paper"].get("title")) for one in missing])
     with ThreadPoolExecutor(4) as workers:
         list(workers.map(add, missing))
@@ -1863,10 +1883,13 @@ def read(run, args):
             row["note"] = "very little text: probably a scan or a cover page"
         if lines and paper.get("other_version") and route == "PMC":
             row["note"] = f"this is the text of {paper['other_version']}: cite that version"
-        if not lines and paper.get("by_hand"):
-            row["note"] = f"an open copy refuses programs, open it by hand: {paper['by_hand']}"
-        if not lines and paper.get("working_paper"):
-            row["note"] = f"an earlier version, often free: https://doi.org/{paper['working_paper']}"
+        if not lines:
+            earlier = paper.get("working_paper") or ""
+            row["note"] = "; ".join(filter(None, [
+                route == "own file" and "no text in the PDF, probably a scan: look at its pages, or run OCR first",
+                paper.get("by_hand") and f"an open copy refuses programs, open it by hand: {paper['by_hand']}",
+                earlier and ("an earlier version, often free: https://doi.org/" if earlier.startswith("10.2139/")  # SSRN refuses programs
+                             else "an earlier version: papers read ") + earlier]))
         if not lines and troubles:
             row.update(status="unknown", note="try again later: " + "; ".join(dict.fromkeys(troubles)))
         if not lines and paper.get("abstract"):
@@ -1940,7 +1963,7 @@ def quotes(run, args):
                 text += "" if turn else essence(line)
             texts[name] = path, starts, pages, text
         path, starts, pages, text = texts[name]
-        parts = [essence(part) for part in re.split(r"\[?(?:\.\.\.|\u2026)\]?", quote)]
+        parts = [essence(part) for part in re.split(r"\[?(?:\.\s?\.\s?\.|\u2026)\]?", quote)]
         at, first = 0, None
         for part in filter(None, parts):
             at = text.find(part, at)
@@ -1948,9 +1971,9 @@ def quotes(run, args):
                 break
             first = at if first is None else first
             at += len(part)
-        verdict = ("no such file" if not path else "too short" if len(quote.split()) < 4 else
+        verdict = ("no such file" if not path else "too short" if len(re.findall(r"[\u3040-\u9fff]|\S+", quote)) < 4 else
                    "missing" if at < 0 or first is None else "found")
-        there, claim = {**figures(quote), **figures(quote, True)}, entry.get("claim") or ""
+        there, claim = {**figures(quote), **figures(quote, True)}, re.sub(r"(?<![\d.,])\d+\([a-zA-Z]\)", "", entry.get("claim") or "")  # 401(k) is a name
         other = min(([number for value, number in figures(claim, way).items() if value not in there] for way in (True, False)), key=len)
         if verdict == "found" and other:
             verdict = f"number not in quote: {' '.join(other)}"
@@ -2154,7 +2177,13 @@ def registered(run, doi):
         if not absent(problem):
             raise
     with suppress(Fail):  # the same record as from doi.org, which takes up to 9 seconds for it
-        return fetch_json(run, "datacite", path, accept=form, tries=1)
+        record = fetch_json(run, "datacite", path, accept=form, tries=1)
+        for name in record.get("author") or []:  # most repositories send the whole name
+            family, comma, given = (name.get("literal") or "").partition(", ")
+            if comma and re.fullmatch(r"(?:[a-z]+ )*\S+", family):  # not "Ministry of Health, Labour and Welfare"
+                name.update(family=family, given=given)
+                del name["literal"]
+        return record
     try:  # mEDRA and others
         return fetch_json(run, "doi", path, accept=form)
     except Fail as problem:
@@ -2240,6 +2269,12 @@ def titled(run, title):
     return records
 
 
+def book_or_journal(record):
+    """Crossref names the series first and the book last."""
+    within = record.get("container-title")
+    return untagged(first(within[::-1] if isinstance(within, list) else within))
+
+
 def first(value):
     return (value[0] if value else "") if isinstance(value, list) else value or ""
 
@@ -2270,7 +2305,7 @@ def facts(record):
     mark, title = split_mark(full)
     return {"title": title, "mark": mark, "full": full, "names": names,
             "years": sorted(int(year) for year in years if year), "volume": first_number(record.get("volume")),
-            "versions": record.get("type") in ("dataset", "software"),
+            "versions": record.get("type") in ("dataset", "software", "database"),  # the manuals of R are a database
             "pages": {first_number(record.get(field)) for field in ("page", "article-number")} - {None},
             "page": " or ".join(filter(None, (record.get(field) for field in ("page", "article-number"))))}
 
@@ -2285,7 +2320,7 @@ NO_PAGES = rf"\S*{DOI}|https?://\S+|IS[SB]N\D*(?:1[03]\D+)?[\dXx-]+|\d+(?:[-\u20
 
 def wrong_year(years, known):
     """The registry has the year of the first release of a program; a citation has that of the version."""
-    return bool(known["years"]) and years.isdisjoint(known["years"]) and not (known["versions"] and max(years) > known["years"][-1])
+    return bool(known["years"]) and years.isdisjoint(known["years"]) and not (known["versions"] and max(years) > known["years"][0])
 
 
 def wrong_page(page, known):
@@ -2303,7 +2338,7 @@ def compare(entry, known):
         years = {int(year) for year in re.findall(r"\b((?:1[6-9]|20)\d\d)[a-z]?\b", rest)}
         if years and wrong_year(years, known):
             wrong.append("year")
-        if known["names"] and len(rest.split()) > 3 and not has_name(rest, known["names"][0]):
+        if known["names"] and len(rest.split()) > 3 and not has_author(rest, known["names"][0]):
             wrong.append("first author")
         line = re.sub(NO_PAGES, " ", entry["raw"])
         titled = {found[1:] for found in PAGES.findall(f": {known['title']}")}
@@ -2317,7 +2352,7 @@ def compare(entry, known):
         wrong.append("year")
     if entry.get("author") and known["names"]:
         author = re.split(r"\s+and\s+", entry["author"])[0]
-        if not has_name(author, known["names"][0]):
+        if not has_author(author, known["names"][0]):
             wrong.append("first author")
     volume = first_number(entry.get("volume"))
     if volume and known["volume"] and volume != known["volume"] and not {volume, known["volume"]} & set(known["years"]):  # some count by year
@@ -2467,7 +2502,7 @@ def namesake(run, record, wanted):
     except Fail:
         found = fetch_json(run, "crossref", "", {"query.title": title[:300], "query.author": known["names"][0], "rows": 10,
                                                  "select": "DOI,type,title,subtitle,author,issued,published"})["message"]["items"]
-    for one in found:
+    for one in sorted(found, key=lambda one: bare_doi(one["DOI"]).startswith("10.2139/")):  # SSRN last: it refuses programs
         if wanted(one) and same(facts(one)) and bare_doi(one["DOI"]) != bare_doi(record.get("DOI")):
             return bare_doi(one["DOI"])
     return ""
@@ -2701,8 +2736,10 @@ def lean(record):
     """The fields that a citation program uses; Crossref adds references, licences and more."""
     fields = ("volume", "issue", "page", "article-number", "publisher", "DOI", "ISBN", "ISSN", "URL", "version", "language")
     kind, known = record.get("type"), facts(record)
+    if kind in ("article", "article-journal") and not record.get("container-title"):
+        kind = "preprint"  # what arXiv calls an article
     row = {"id": record.get("DOI") or record.get("id"), "type": KINDS.get(kind, [kind if kind == "software" else "document"])[0],
-           "title": known["full"], "container-title": untagged(first(record.get("container-title"))), "issued": record.get("issued"),
+           "title": known["full"], "container-title": book_or_journal(record), "issued": record.get("issued"),
            **{field: first(record.get(field)) for field in fields}}
     for role in ("author", "editor"):
         row[role] = [{part: text for part in ("family", "given", "literal", "suffix") if (text := (name.get(part) or "").strip(" ,;"))}
@@ -2761,11 +2798,11 @@ def written(row, style):
         lines = [("TY", ris), *people, ("TI", row.get("title")), ("T2", within), ("PY", year), ("VL", row.get("volume")), ("IS", row.get("issue")),
                  ("SP", start), ("EP", end), ("PB", row.get("publisher")), ("SN", row.get("ISBN") or row.get("ISSN")), ("DO", row.get("DOI")), ("UR", row.get("URL"))]
         return "\n".join(f"{tag}  - {value}" for tag, value in lines if value) + "\nER  - \n"
-    people = {role: " and ".join(f"{{{escaped(name['literal'])}}}" if "literal" in name else escaped(", ".join(f"{{{part}}}" if "," in part else part for part in (name.get("family"), name.get("suffix"), name.get("given")) if part))
+    people = {role: " and ".join(f"{{{escaped(next(iter(name.values())))}}}" if "literal" in name or len(name) == 1 else escaped(", ".join(f"{{{part}}}" if "," in part else part for part in (name.get("family"), name.get("suffix"), name.get("given")) if part))
                                  for name in row.get(role, [])) for role in ("author", "editor")}
     fields = {**people, "title": shielded(escaped(row.get("title", ""))), {"article": "journal", "inproceedings": "booktitle", "incollection": "booktitle"}.get(bib, "howpublished"): escaped(within),
               "volume": escaped(row.get("volume", "")), "number": escaped(row.get("issue", "")), "pages": escaped(re.sub(r"(?<=\w)[-\u2013](?=\w)", "--", pages)), "year": year,
-              {"techreport": "institution", "phdthesis": "school"}.get(bib, "publisher"): escaped(row.get("publisher", "")),
+              {"techreport": "institution", "phdthesis": "school", "misc": "publisher" if within else "howpublished"}.get(bib, "publisher"): escaped(row.get("publisher", "")),
               "isbn": row.get("ISBN"), "doi": row.get("DOI"), "url": row.get("URL")}
     return f"@{bib}{{x,\n" + ",\n".join(f"  {field}={{{value}}}" for field, value in fields.items() if value) + "\n}"
 
@@ -3257,4 +3294,4 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    openalex.start(main)

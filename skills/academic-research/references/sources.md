@@ -92,7 +92,7 @@ Not used: the search of MPRA and of EconPapers (`robots.txt` closes both to prog
 
 - A title may differ from the registry in up to a tenth of its letters. So one changed word in a long title can pass: compare the `title` column with your line where it matters.
 - It reads BibTeX, RIS, PubMed exports, CSV files of this skill, Zotero or Scopus, and plain text with one reference in each line, in UTF-8 or the older Windows encoding. For a PDF or Word file, copy the list into a text file first.
-- It compares title, year, first author, volume and first page with the registry. `differs` gives the volume and pages that the registry has. In a plain line it compares no volume, and the first page only when the line gives a range (`67-81`). It does not compare the other authors, the name of the journal (too many short forms) or the last page.
+- It compares title, year, first author, volume and first page with the registry. `differs` gives the volume and pages that the registry has. In a plain line it compares no volume, and the first page only when the line gives a range (`67-81`). It does not compare the other authors, the name of the journal (too many short forms) or the last page. When both year and first author differ, it found another work with this title, or the reference is invented: search for the title and the author.
 - `same paper as` in `notices` names entries that lead to one DOI, or to a working paper and its article. Two chapters that carry the DOI of their book are named too.
 - `ok` says that the paper exists as cited. It does not say that the paper supports your statement: see [claims.md](claims.md).
 - DOIs from before about 2002 can hold angle brackets, such as `10.1002/(SICI)1096-987X(199803)19:4<377::AID-JCC1>3.0.CO;2-P`. All commands read them.
@@ -141,7 +141,7 @@ It does not ask whether a reference is right: that is `papers check`.
 - An empty column proves nothing: the paper can still have an article, a replication or data.
 - The result in FLoRA is a short label. Read the replication before you write that a finding failed.
 - Cite the article, not the working paper, only after you have read the article: the results can differ.
-- For an article without an open copy, `papers read` puts the address of a working paper with the same title and first author into `note`. The script does not fetch it: the user opens it.
+- For an article without an open copy, `papers read` names a working paper with the same title and first author in `note`. Read it with the command given there. SSRN refuses programs: the user opens that one. Cite the version that you read.
 
 ## Limits
 

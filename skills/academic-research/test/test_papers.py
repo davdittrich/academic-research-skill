@@ -363,6 +363,88 @@ class PapersTest(unittest.TestCase):
 
     # search
 
+    def test_a_word_with_a_hyphen_stays_one_word(self):
+        self.assertEqual(papers.translate('COVID-19 AND ("well-being" OR e-learn* OR trust)'), '"COVID-19" AND ("well-being" OR e-learn* OR trust)')
+        for source, name, form in ((papers.from_arxiv, "search_query", 'all:"e-learn*"'), (papers.from_s2, "query", '"e-learn*"')):  # both ignore the star, and find nothing without the quotes
+            source(openalex.Run(True), "e-learn*", None, None, None, 5)
+            self.assertEqual(self.server.seen[-1][1][name], form)
+
+    def test_pubmed_reports_and_chapters(self):
+        def book(pmid, title, chapter=""):
+            return (f"<PubmedBookArticle><BookDocument><PMID>{pmid}</PMID><ArticleIdList><ArticleId IdType='doi'>10.1000/{pmid}</ArticleId></ArticleIdList>"
+                    f"<Book><Publisher><PublisherName>NIHR</PublisherName></Publisher><BookTitle>{title}</BookTitle><PubDate><Year>2015</Year></PubDate>"
+                    "<AuthorList><Author><LastName>Li</LastName><ForeName>Bo</ForeName></Author></AuthorList></Book>"
+                    f"{chapter and f'<ArticleTitle>{chapter}</ArticleTitle>'}<Abstract><AbstractText>We ask.</AbstractText></Abstract>"
+                    "<PublicationType>Review</PublicationType></BookDocument></PubmedBookArticle>")
+        answer = f"<PubmedArticleSet>{book(21, 'A report')}{pubmed(11, TITLE)}{book(22, 'A book', 'A chapter')}</PubmedArticleSet>"
+        with mock.patch.object(papers, "fetch", lambda *_: answer.encode()), mock.patch.object(
+                papers, "fetch_json", lambda *_: {"esearchresult": {"count": "3", "idlist": ["21", "11", "22"]}}):
+            rows = papers.from_pubmed(openalex.Run(False), "trust", None, None, None, 9)[2]
+        self.assertEqual([row["title"] for row in rows], ["A report", TITLE, "A chapter"])
+        self.assertEqual([rows[0][name] for name in ("year", "authors", "source", "type", "doi", "pmid", "abstract")],
+                         [2015, "Bo Li", "NIHR", "review", "10.1000/21", "21", "We ask."])
+
+    def test_output_is_utf8_on_every_system(self):
+        table = self.folder / "found.csv"
+        table.write_text("id,title\nW1,\u0141\u00f3d\u017a\n", encoding="utf-8")
+        done = subprocess.run([sys.executable, SKILL / "scripts/papers.py", "rank", table], capture_output=True,
+                              env={**os.environ, "PYTHONIOENCODING": "cp1252"})
+        self.assertIn("\u0141\u00f3d\u017a", done.stdout.decode("utf-8"), done.stderr)
+        bib = self.folder / "old.bib"
+        bib.write_bytes("@misc{m\u00fcller, title={T}}".encode("cp1252"))
+        done = subprocess.run([sys.executable, SKILL / "scripts/papers.py", "tidy", bib, "--out", self.folder / "new.bib"], capture_output=True)
+        self.assertNotIn(b"Traceback", done.stderr)
+
+    def test_a_table_saved_again_by_another_program(self):
+        table = self.folder / "found.csv"
+        table.write_text("id,title,year,cited_by_count,is_retracted\nW1,One,2001.0,12.0,TRUE\nW2,Two,,,\n")
+        rows = self.rows("rank", table, "--columns", "id,year,cited_by_count,is_retracted")
+        self.assertEqual([list(row.values()) for row in rows], [["W1", "2001", "12", "True"], ["W2", "", "0", "False"]])
+
+    def test_the_last_mark_counts_under_any_identifier(self):
+        found, marks = self.folder / "found.csv", self.folder / "marks.csv"
+        found.write_text("id,title,doi,openalex\nW1,One,10.1000/x,\n10.1000/x,One,10.1000/x,\nW2,Two,,\n")
+        for last, other in (("W1", "10.1000/x"), ("10.1000/x", "W1")):
+            marks.write_text(f"id,mark\n{other},unsure\n{last},include\n")
+            self.rows("rank", found, "--marks", marks)
+            self.assertIn("1 included, 0 unsure", self.err)
+            self.assertNotIn("not in the files", self.err)
+        row = f"{TITLE},Joyce Berg,2019"
+        found.write_text(f"id,doi,title,authors,year\nW2,10.1000/x,{row}\nW1,,{row}\n")  # one paper by its title
+        marks.write_text("id,mark\nW1,exclude\n")
+        self.rows("rank", found, "--marks", marks)
+        self.assertIn("not in the files: w1", self.err)
+
+    def test_identifiers_in_an_address(self):
+        for end in ("/full", "/abstract", "/pdf", "/epdf", "/full/html"):
+            self.assertEqual(papers.bare_doi("https://www.frontiersin.org/articles/10.3389/fpsyg.2018.01234" + end), "10.3389/fpsyg.2018.01234")
+        self.assertEqual(papers.bare_doi("10.1000/full"), "10.1000/full")
+        for address, doi in (("https://iopscience.iop.org/article/10.1088/1742-6596/12/1/012/meta", "10.1088/1742-6596/12/1/012"),
+                             ("https://link.springer.com/content/pdf/10.1007/s11127-008-9300-1.pdf", "10.1007/s11127-008-9300-1"),
+                             ("https://academic.oup.com/qje/article/10.1162/003355300554926/1839999?login=false", "10.1162/003355300554926"),
+                             ("https://academic.oup.com/qje/article/doi/10.1162/003355300554926", "10.1162/003355300554926"),
+                             ("https://doi.org/10.1088/1742-6596/12/1/012", "10.1088/1742-6596/12/1/012")):
+            self.assertEqual(papers.bare_doi(address), doi)
+        file = self.folder / "own"
+        for text, doi in (("TY  - JOUR\nTI  - One\nUR  - https://doi.org/10.1000/one\nER  - \n", "10.1000/one"),
+                          ("@misc{a, title={Two}, eprint={1706.03762}, archivePrefix={arXiv}}", "10.48550/arxiv.1706.03762"),
+                          ("@misc{a, title={Two}, url={https://arxiv.org/abs/1706.03762}}", "10.48550/arxiv.1706.03762"),
+                          ("@misc{a, title={Two}, url={https://academic.oup.com/aje/article/10.1093/aje/kwaa123/5868593}}", "10.1093/aje/kwaa123")):
+            file.write_text(text)
+            self.assertEqual(papers.exported(file)[0].get("doi"), doi)
+
+    def test_a_book_in_place_of_an_abstract_is_cut_on_screen_only(self):
+        texts = {"Long": "x" * 200_000, "Normal": "y" * 6_000}
+        table = self.folder / "found.csv"
+        with table.open("w", newline="") as stream:
+            csv.writer(stream).writerows([("id", "title", "abstract"), *((name, name, text) for name, text in texts.items())])
+        long, normal = (row["abstract"] for row in self.rows("rank", table, "--columns", "title,abstract"))
+        self.assertEqual(normal, texts["Normal"])
+        self.assertLess(len(long), 6_100)
+        self.assertRegex(long, r"x \[194,000 more characters, --out FILE keeps them\]$")
+        self.run_cli("rank", table, "--out", self.folder / "ranked.csv")
+        self.assertIn(texts["Long"], (self.folder / "ranked.csv").read_text())
+
     def test_and_beside_or_needs_brackets(self):  # the sources read `a OR b AND c` differently
         for query in ("a OR b AND c", "a b OR c", "a OR b NOT c", "x AND (a OR b c)"):
             with self.subTest(query), self.assertRaisesRegex(papers.Fail, "brackets"):
@@ -812,7 +894,7 @@ class PapersTest(unittest.TestCase):
         self.assertEqual(self.asked("s2")[0]["query"], '("trust game" | "AND-gate") + culture -monkeys')
         self.assertEqual((self.asked("s2")[0]["year"], self.asked("s2")[0]["sort"]), ("2010-2020", "citationCount:desc"))
         self.assertEqual(self.asked("core")[0]["q"],
-                         '(("trust game" OR AND-gate) AND culture NOT monkeys) AND yearPublished>=2010 AND yearPublished<=2020')
+                         '(("trust game" OR "AND-gate") AND culture NOT monkeys) AND yearPublished>=2010 AND yearPublished<=2020')
         self.assertEqual([(p.get("offset"), p["limit"]) for p in self.asked("core")], [("0", "100"), ("100", "2")])
         self.assertEqual(len(rows), 103)
         self.assertIn({"id": "10.1000/a", "pmid": "11", "pmcid": "PMC5", "oa_url": "", "found_in": "s2", "cited_by_count": "9",
@@ -947,19 +1029,20 @@ class PapersTest(unittest.TestCase):
         self.assertEqual([(row["verdict"], row["page"], row["line"]) for row in rows], [("found", "1", "6"), ("missing", "", ""), ("found", "3", "16")])
 
     def test_quotes(self):
-        (self.folder / "a.txt").write_text("Title\nWe find that 28.5% of the peo-\nple trust others (p < 0.05), but\nthe effect was −0.3.\nA range of 5–2 points.\n")
+        (self.folder / "a.txt").write_text("Title\nWe find that 28.5% of the peo-\nple trust others (p < 0.05), but\nthe effect was −0.3.\nA range of 5–2 points.\n\u6587\u5316\u5bf9\u4fe1\u4efb\u3002\n")
         cases = {"we find that 28.5% of the people trust": "found", "find that 285% of the people": "missing",
                  "find that 28.6% of the people": "missing", "but the effect was -0.3": "found",
                  "but the effect was 0.3": "missing", "we find that [...] the effect was": "found",
                  "the effect was [...] we find that": "missing", "28.5% of": "too short", "a range of 5-2 points": "found",
-                 "a range of 52 points": "missing"}
+                 "a range of 52 points": "missing",
+                 "we find that . . . the effect was": "found", "\u6587\u5316\u5bf9\u4fe1\u4efb": "found", "\u6587\u5316": "too short"}
         table = self.folder / "evidence.csv"
         with table.open("w", newline="") as stream:
             csv.writer(stream).writerows([("file", "quote"), *(("a.txt", quote) for quote in cases), ("b.txt", "one two three four")])
         rows = self.rows("quotes", table, code=1)
         self.assertEqual([row["verdict"] for row in rows], [*cases.values(), "no such file"])
         self.assertEqual([row["line"] for row in rows][:4], ["2", "", "", "3"])
-        self.assertIn("7 of 11 quotes", self.err)
+        self.assertIn("8 of 14 quotes", self.err)
 
     def test_numbers_of_a_claim(self):
         cases = {("28.5% of 1,200 people", "we asked 1200 people and 28.50% agreed"): "found",
@@ -983,13 +1066,15 @@ class PapersTest(unittest.TestCase):
                  ("201,930 or 2,019,300", "we asked in 2019 300 people"): "number not in quote: 201,930 2,019,300",
                  ("3.5, 1.24, 1,176 or 140,190", "samples [3,5] F(1,24) F1 (1,176) [140 190]"): "number not in quote: 3.5 1.24 1,176 140,190",
                  ("F(1, 176) = 2.9", "there was F(1,176) = 2.9 in it"): "found",
-                 ("8.5% and 1.31 to 2.68", "it was (8,5 %) and [1,31-2,68] there"): "found"}
+                 ("8.5% and 1.31 to 2.68", "it was (8,5 %) and [1,31-2,68] there"): "found",
+                 ("49% in 401(k) plans", "a rate of 49% in such plans"): "found",
+                 ("Article 6.1(f) and 12.5(a)", "see Article 6.1(f) and 12.5(a) of it"): "found"}
         (self.folder / "a.txt").write_text("\n".join(quote for _, quote in cases))
         table = self.folder / "evidence.csv"
         with table.open("w", newline="") as stream:
             csv.writer(stream).writerows([("file", "claim", "quote"), *(("a.txt", *case) for case in cases)])
         self.assertEqual([row["verdict"] for row in self.rows("quotes", table, code=1)], list(cases.values()))
-        self.assertIn("10 of 24 quotes", self.err)
+        self.assertIn("10 of 26 quotes", self.err)
 
     def test_studies_with_other_numbers_pass(self):
         """A balance tests one sentence. `quotes` compares `claim`, so the sentence has its own column."""
@@ -1003,7 +1088,46 @@ class PapersTest(unittest.TestCase):
                 writer.writerow({"tested": "Payment cuts donations by 10%", "claim": quote, "quote": quote, "file": "a.txt"})
         self.assertEqual([row["verdict"] for row in self.rows("quotes", table)], ["found", "found"])
 
+    def test_a_scan_of_the_user(self):
+        (self.folder / "scan.pdf").write_bytes(b"%PDF")
+        with mock.patch.object(papers, "pdf_lines", lambda file: []):
+            row, = self.rows("read", self.folder / "scan.pdf", "--folder", self.folder / "p")
+        self.assertIn("probably a scan", row["note"])
+
     # check
+
+    def written(self, record, style="bibtex"):
+        return papers.written(papers.lean(record), style)
+
+    def test_a_chapter_names_its_book_and_not_the_series(self):
+        record = crossref("10.1000/c", type="book-chapter", **{"container-title": ["Lecture Notes in Computer Science", "Computer Vision"]})
+        self.assertIn("booktitle={Computer Vision}", self.written(record))
+
+    def test_a_preprint_names_its_archive(self):
+        text = self.written(crossref("10.48550/arxiv.1", type="article", publisher="arXiv"))
+        self.assertTrue(text.startswith("@misc") and "howpublished={arXiv}" in text, text)
+        text = self.written(crossref("10.1000/d", type="dataset", publisher="Zenodo", **{"container-title": ["Trust data"]}))
+        self.assertTrue("howpublished={Trust data}" in text and "publisher={Zenodo}" in text, text)
+
+    def test_a_group_as_author(self):
+        for name in ({"family": "ESHRE Steering Committee"}, {"name": "ESHRE Steering Committee"}, {"literal": "ESHRE Steering Committee", "suffix": "Jr."}):
+            self.assertIn("author={{ESHRE Steering Committee}}", self.written(crossref("10.1000/g", author=[name])))
+
+    def test_names_that_datacite_does_not_split(self):
+        for name, cited in (("Lofaro, Nicole", "Lofaro, Nicole"), ("Nicole Lofaro", "Lofaro, Nicole"), ("Nicole Lofaro", "N. Lofaro")):
+            record = crossref("10.5000/osf", author=[{"literal": name}])
+            with mock.patch.dict(DATACITE, {"10.5000/osf": record}):
+                found = papers.registered(openalex.Run(True), "10.5000/osf")
+            self.assertEqual(papers.compare({"title": TITLE, "author": cited, "year": "2019"}, papers.facts(found)), [])
+            self.assertEqual(papers.compare({"title": TITLE, "author": "Berg, Joyce", "year": "2019"}, papers.facts(found)), ["first author"])
+        for name, family in (("van der Berg, Jan", "van der Berg"), ("Ministry of Health, Labour and Welfare", None), ("University of California, Berkeley", None)):
+            with mock.patch.dict(DATACITE, {"10.5000/osf": crossref("10.5000/osf", author=[{"literal": name}])}):
+                self.assertEqual(papers.registered(openalex.Run(True), "10.5000/osf")["author"][0].get("family"), family)
+        self.assertIn("author={Lofaro, Nicole}", self.written({**record, "author": [{"family": "Lofaro", "given": "Nicole"}]}))
+
+    def test_r_itself_is_cited_with_the_year_of_its_version(self):
+        known = papers.facts(crossref("10.32614/r.manuals", "R", type="database", published={"date-parts": [[2026]]}, issued={"date-parts": [[2000]]}))
+        self.assertEqual([papers.wrong_year({year}, known) for year in (1999, 2000, 2024, 2026)], [True, False, False, False])
 
     def verdicts(self, *argv, code=1):
         return {row["input"]: row for row in self.rows("check", *argv, code=code)}
@@ -1767,7 +1891,7 @@ class PapersTest(unittest.TestCase):
         self.server.works["10.1000/good"] = work(1, TITLE, "10.1000/good")
         self.server.titled = self.server.titled[3:]
         row, = self.rows("read", "10.1000/good", "--folder", self.folder / "p")
-        self.assertEqual(row["note"], "an earlier version, often free: https://doi.org/10.3386/w1")
+        self.assertEqual(row["note"], "an earlier version: papers read 10.3386/w1")
         self.assertFalse([one for one in self.asked("crossref") if "query.title" in one])
 
     def test_an_article_has_no_article(self):
@@ -1832,6 +1956,13 @@ class PapersTest(unittest.TestCase):
             row, = self.rows("read", "10.1000/good", "--folder", self.folder / "p")
         self.assertEqual((row["status"], row["note"]), ("nothing", "an earlier version, often free: https://doi.org/10.2139/ssrn.1"))
         self.assertFalse([path for path, *_ in self.server.seen if "ssrn" in path])
+
+    def test_earlier_version_beside_a_copy_that_refuses_programs(self):
+        self.server.works["10.1000/good"] = work(1, TITLE, "10.1000/good")
+        self.server.titled = [places(TITLE, ("10.2139/ssrn.1", "repository")), places(TITLE, ("10.3386/w1", "repository"))]
+        with mock.patch.object(papers, "full_text", lambda run, paper, *_: paper.update(by_hand="https://x.org/a.pdf") or (None, [])):
+            row, = self.rows("read", "10.1000/good", "--folder", self.folder / "p")
+        self.assertEqual(row["note"], "an open copy refuses programs, open it by hand: https://x.org/a.pdf; an earlier version: papers read 10.3386/w1")
 
     def test_no_question_about_a_paper_with_text(self):
         self.server.works["10.1000/good"] = work(1, TITLE, "10.1000/good", ids={"pmcid": "PMC5"})

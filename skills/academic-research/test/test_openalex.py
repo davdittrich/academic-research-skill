@@ -386,6 +386,12 @@ class OpenAlexTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("W903", self.ids(rows))
         self.assertFalse({"W50", "W901", "W600", "W902"} & self.ids(rows))
+        read.write_bytes("id;title\nW50;f\u00fcr\nW901;b\nW600;c\n10.1000/902;d\n".encode("cp1252"))  # as Excel saves it
+        again = self.run_cli("snowball", "W1", "W2", "--exclude", str(read))[1]
+        self.assertEqual(self.ids(again), self.ids(rows))
+
+    def test_a_plain_pmcid(self):
+        self.assertEqual(openalex.locate("PMC5815332"), ("works", "pmcid:PMC5815332"))
 
     def test_a_missing_exclude_file_is_named_before_any_call(self):
         self.assertEqual(self.run_cli("snowball", "W1", "--exclude", "/no/such.csv")[0], 1)
@@ -408,6 +414,8 @@ class OpenAlexTest(unittest.TestCase):
         self.server.near = {500: [70, 71, 72], 51: [71, 72], 52: [72, 500]}
         code, rows = self.run_cli("expected", "--about", "trust and culture", "--since", "2021")
         self.assertEqual((code, [(row["id"], row["links"]) for row in rows]), (0, [("W72", "3"), ("W71", "2"), ("W500", "1"), ("W70", "1")]))
+        self.assertEqual(list(rows[0]), "id,title,year,authors,source,type,links".split(","))
+        self.assertIn("abstract", self.run_cli("expected", "--about", "trust and culture", "--abstract")[1][0])
         self.assertIn("3 recent papers", self.err)
         (_, sent, *_), *_ = [one for one in self.server.seen if "search.semantic" in dict(one[1])]
         self.assertEqual((dict(sent)["search.semantic"], dict(sent)["filter"]), ("trust and culture", "type:!peer-review,publication_year:>2020"))

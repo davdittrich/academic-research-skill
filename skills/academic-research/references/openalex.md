@@ -93,7 +93,7 @@ A new round finds more than a longer list. In a test on 40 published reviews wit
 
 ## What reviewers expect
 
-Authors look for the references that reviewers will expect before they submit. `oa expected` names them from what recent papers do. It reads the 50 papers of the last five years that are closest in meaning to the topic. For each reference of the draft it also reads up to 100 recent papers that cite it. `links` is the number of these papers that cite the work. A close paper can itself be a row with `links` 0, because it shares references with the draft. The references of the draft are left out.
+Authors look for the references that reviewers will expect before they submit. `oa expected` names them from what recent papers do. It reads the 50 papers of the last five years that are closest in meaning to the topic. For each reference of the draft it also reads up to 100 recent papers that cite it. `links` is the number of these papers that cite the work. A close paper can itself be a row with `links` 0, because it shares references with the draft. The references of the draft are left out. `--out FILE` also keeps DOI, citations and topic.
 
 1. Start with the topic only: the title and abstract, or one exact sentence. Run it once for each strand: the question, the method, the data.
 2. Keep the rows that fit, and run it again with their IDs. Papers that share references with the draft then set the order, not only the words of the topic.

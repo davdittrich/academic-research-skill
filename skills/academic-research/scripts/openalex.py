@@ -44,6 +44,7 @@ DEEP = 10_000  # page= and sample= both stop here
 TRIES = 6
 MAX_WAIT = 60
 KEEP = 24 * 3600  # seconds a saved answer stays valid
+ABSTRACT = 6_000  # characters printed; a few sources file a whole chapter as the abstract
 CITERS = 100  # citing works read per snowball seed
 CANDIDATES = 2_000  # ranked snowball candidates looked up at most
 
@@ -417,6 +418,8 @@ def write(run, args, rows):
                 writer.writeheader()
             put = writer.writerow
         for row in rows:
+            if not args.out and len(text := row.get("abstract") or "") > ABSTRACT:
+                row = {**row, "abstract": f"{text[:ABSTRACT]} [{len(text) - ABSTRACT:,} more characters, --out FILE keeps them]"}
             put(row)
             run.rows += 1
 
@@ -433,6 +436,8 @@ def locate(raw):
         text = "orcid:" + text
     elif re.fullmatch(r"\d{4}-\d{3}[\dXx]", text):
         text = "issn:" + text
+    elif re.fullmatch(r"PMC\d+", text, re.I):
+        text = "pmcid:" + text
     prefix = text.partition(":")[0].lower()
     if prefix in PREFIXES:
         return PREFIXES[prefix], prefix + text[len(prefix):]
@@ -626,15 +631,18 @@ def expected(run, args):
     run.oql = f"works cited by {sum(map(bool, lists.values()))} recent papers since {since} on: {args.about}"
     if seeds:
         run.oql += f"; {len(seeds)} references: {' '.join(sorted(seeds)[:20])}"
+    if not args.out and not args.select:
+        args.columns = args.columns or "id,title,year,authors,source,type,links" + ",abstract" * args.abstract
     select, shape = view(args, True)
     write(run, args, ({**shape(record), "links": links[work], "score": round(score[work], 4)}
                       for work, record in resolve(run, "works", {work: work for work in order[:args.limit]}, select) if record))
 
 
 def snowball(run, args):
-    known = "\n".join(Path(file).read_text(encoding="utf-8-sig") for file in args.exclude)
+    known = "\n".join(Path(file).read_text(encoding="utf-8-sig", errors="replace") for file in args.exclude)
     read = set(re.findall(r"\bW\d+\b", known))
-    read_dois = {doi.lower() for doi in re.findall(r'(?m)(?:^|,)"?(10\.\d{4,9}/[^\s",]+)', known)}  # a cell that starts with a DOI
+    cells = re.findall(r'(?m)(?:^|[,;\t])"?(10\.\d{4,9}/[^\s",]+)', known)  # those that start with a DOI
+    read_dois = {form.lower() for doi in cells for form in (doi, doi.partition(";")[0])}  # Excel writes a semicolon in many countries
     lists, seeds, extra, seed_texts = {}, set(), [], {}
 
     def add(record):
@@ -846,5 +854,11 @@ def main(argv=None):
     return 0
 
 
-if __name__ == "__main__":
+def start(main):
+    for stream in (sys.stdout, sys.stderr):  # Windows has its own encoding, without most letters
+        stream.reconfigure(encoding="utf-8", errors=stream.errors)
     sys.exit(main())
+
+
+if __name__ == "__main__":
+    start(main)
