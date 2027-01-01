@@ -75,6 +75,7 @@ class Run:
         self.fresh, self.reused = fresh, 0
         self.costs, self.left, self.total, self.oql, self.rows, self.grouped = [], None, None, None, 0, False
         self.titles = {}  # answers that papers.py asked for ahead
+        self.silent = set()  # hosts of links that let a request time out
         self.warnings = {}  # a dict keeps the order and drops repeats
 
     def warn(self, text):

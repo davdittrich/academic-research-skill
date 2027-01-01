@@ -57,7 +57,7 @@ papers search '(payment OR reward) AND "blood donation"' --own meaning="does pay
 | `--show` | What it ranks | Use |
 |---|---|---|
 | `similar` | Works linked with the seeds by shared references and shared citations | A quick look, in seconds. `papers similar` finds more, in up to two minutes |
-| `citing` | All works that cite the seeds: first those that cite most of them, then those that Semantic Scholar marks as building on them, then by citations a year. Up to 500 rows. Behind a WARNING, Inciteful gave works near the seeds, which need not cite them | Later work; with `--since` the new work, with `--title` one side of a much cited paper |
+| `citing` | All works that cite the seeds: first those that cite most of them, then by citations a year, which count three times for works that Semantic Scholar marks as building on a seed. Up to 500 rows. Behind a WARNING, Inciteful gave works near the seeds, which need not cite them | Later work; with `--since` the new work, with `--title` one side of a much cited paper |
 | `cited` | The references of the seeds, by all their citations | Earlier work |
 | `important` | PageRank in the network two steps around the seeds: works cited by much cited works | What the field rests on. Old papers lead, some from beside the topic |
 | `recent` | The same, only the last three years | |
@@ -104,11 +104,16 @@ Not used: the search of MPRA and of EconPapers (`robots.txt` closes both to prog
 - A reference line is compared by its DOI, PMID or PMCID when it has one, else by its title. The arXiv number in a longer line is not compared: a wrong one passes.
 - A line that holds only a title leads to the most cited paper with exactly this title. Compare year and author in the row with what the user means. `papers cite` takes the year of the volume, not that of the first online version, in APA, BibTeX, RIS and CSL.
 - Without a DOI, a title of fewer than 15 letters (`Bowling alone`) is matched only when the line starts with the authors and holds the right first author and year, or the volume, first page and year of the record.
+- For a note in place of a reference (`Akerlof market for lemons QJE 1970`) the verdict is `not found`, and `notices` gives the nearest work that names the same first author. Look whether it is the one you mean: it can be a working paper, a reply or a review.
 - A retracted paper is also known by the mark in its title (`RETRACTED ARTICLE:`), which does not count as a difference.
 
 ## What `papers cite` writes
 
 BibTeX styles write titles in small letters. The script puts braces around words that need their capitals: `{DNA}`, `{AlphaFold}`, and names in a title written like a sentence. It cannot tell a name from other words when a title has a capital on each word (`Trust in Germany`, `Hepatitis A Vaccination`): add those braces yourself. Mathematics and TeX commands in a title stay as they are (`$$\Lambda $$CDM` becomes `{$\Lambda$}{CDM}`), and a dollar sign that means money is escaped.
+
+APA 7 is written from the registry record too, as plain text: set the journal and the volume in italics yourself. Titles keep the capitals of the registry, where APA wants them like a sentence. Every other style comes from doi.org, which takes 2 to 3 seconds for each paper, needs a DOI and leaves out groups of authors; a WARNING names most of these papers.
+
+The registry has only the first page of many JSTOR papers. The script then takes the range from Semantic Scholar, and a WARNING names the papers without one.
 
 ## What `papers tidy` changes
 
@@ -144,7 +149,7 @@ It does not ask whether a reference is right: that is `papers check`.
 | `data` | The public data set or program in OpenAIRE that carries the title of the paper and shares an author |
 
 - An empty column proves nothing: the paper can still have an article, a replication or data.
-- The result in FLoRA is a short label. Read the replication before you write that a finding failed.
+- The result in FLoRA is a short label, and can concern one of several studies in the paper. Read the replication before you write that a finding failed.
 - Cite the article, not the working paper, only after you have read the article: the results can differ.
 - For an article without an open copy, `papers read` names a working paper with the same title and first author in `note`. Read it with the command given there. SSRN refuses programs: the user opens that one. Cite the version that you read.
 

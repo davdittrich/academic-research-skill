@@ -208,3 +208,20 @@ With the skill the agents used 17% fewer tokens in all and 10% more time. What t
 - **Later papers.** `papers network --show citing` gave 99 works near the seed, none of the 12 papers that the two agents named. It now reads the list of citing works from Semantic Scholar: 8 of the 12 are in its first 265 of 1,831.
 - **Bibliography.** `papers check` called an article right that stood under a wrong journal. It now names the journal of the registry when it is another one: for 16 of 1,108 entries in real BibTeX files, of which 9 have the DOI of a reprint in a book and 3 another name of the right journal. Of 3,027 names and short forms from PubMed it takes 42 for another journal, mostly after a change of name, so this is a notice and not a verdict.
 - **Quotes.** One paper had "signi…cant" and "e¤ect" in 453 places, from an old word processor. `papers read` now writes the letters. 300 other PDF files stayed the same.
+
+## Six more runs, and what they changed
+
+On 2027-01-01, again without OpenAlex budget for the skill:
+
+| Task | Tokens with / without | Seconds with / without | Result with / without |
+|---|---|---|---|
+| Table of studies, skill with the new quick way | 155,000 / 171,000 | 419 / 375 | 40 / 41 studies |
+| Later papers, skill with the new list | 96,000 / 121,000 | 137 / 88 | not compared again |
+| Check a draft with 4 planted errors | 108,000 / 114,000 | 142 / 150 | All found / all found |
+| BibTeX and APA from 10 rough notes | 91,000 / 89,000 | 124 / 84 | APA with holes / complete |
+| The same, skill after the changes below | 81,000 / 89,000 | 52 / 84 | Complete / complete |
+
+- **Styled citations.** The APA text of doi.org lacked a group author, the 21st author, subtitles, article numbers and the publishers of books. The script now writes APA itself: 41 papers take 5 to 12 seconds, not 108.
+- **Notes.** `papers check` gave only `not found` for most notes. For 13 notes it now gives the work itself or a reprint 4 times and the nearest one 8 times, of which 2 are a reply. For 2 invented references it gives none. Of equal records it takes the most cited one, not a reprint or a comment. The hint comes from 20 candidates of Crossref, which take no longer than 5; a match must be among the first 5, because with 20 an invented reference got a DOI. 36 references from a Crossref sample kept their verdict and DOI.
+- **A dead host.** One address that did not answer held `papers read` for 82 seconds, because HTTP and HTTPS were tried twice each. It now costs 20 seconds once: nine papers took 26 seconds, and more than 85 before.
+- **Order of citing works.** The mark "builds on the seed" came before all citations, so a work with 401 citations stood at place 160. Citations a year now count three times for marked works: of 11 works that the agents chose, 9 stand in the first 103, before 4.

@@ -15,6 +15,7 @@ import json
 import os
 import re
 import shlex
+import socket
 import subprocess
 import sys
 import tempfile
@@ -22,6 +23,7 @@ import threading
 import time
 import unicodedata
 import unittest
+import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
@@ -586,9 +588,9 @@ class PapersTest(unittest.TestCase):
         self.assertEqual(self.asked("openalex"), [])  # the records are complete
 
     def test_network_reads_the_works_that_cite(self):
-        """First those that cite most seeds, then those that build on one, then by citations a year."""
+        """First those that cite most seeds, then by citations a year, which count three times for those that build on a seed."""
         real, year = Sources.on_s2, datetime.date.today().year
-        lists = {"DOI:10.1000/seed": [("a", year - 9, 100), ("b", year, 20), ("c", year - 2, 1), ("old", 2001, 900), ("e", year, 0)], "PMID:7": [("c", year - 2, 1)]}
+        lists = {"DOI:10.1000/seed": [("a", year - 9, 100), ("b", year, 20), ("c", year - 2, 1), ("old", 2001, 900), ("e", year, 15), ("f", year, 0)], "PMID:7": [("c", year - 2, 1)]}
 
         def on_s2(handler, rest, params):
             if not rest.endswith("/citations"):
@@ -597,13 +599,13 @@ class PapersTest(unittest.TestCase):
             if cited is None:
                 return handler.reply({"error": "none"}, 404)
             start = int(params["offset"])
-            part = [{"citingPaper": {"paperId": name, "title": f"Trust {name}", "year": when, "citationCount": n}, "isInfluential": name == "e"} for name, when, n in cited[start:start + 2]]
+            part = [{"citingPaper": {"paperId": name, "title": f"Trust {name}", "year": when, "citationCount": n}, "isInfluential": name in "ef"} for name, when, n in cited[start:start + 2]]
             handler.reply({"data": part + [{"citingPaper": {"paperId": None}}], **({"next": start + 2} if len(cited) > start + 2 else {})})
 
         seeds = ("10.1000/seed", "pmid:7", "--show", "citing")
         with mock.patch.object(Sources, "on_s2", on_s2):
-            self.assertEqual([row["id"] for row in self.rows("network", *seeds)], [f"10.1000/{name}" for name in ("c", "e", "old", "b", "a")])
-            self.assertIn("5 works cite them", self.err)
+            self.assertEqual([row["id"] for row in self.rows("network", *seeds)], [f"10.1000/{name}" for name in ("c", "e", "old", "b", "a", "f")])
+            self.assertIn("6 works cite them", self.err)
             self.assertEqual([row["id"] for row in self.rows("network", *seeds, "--since", "2010", "--title", "trust", "--limit", "2")], ["10.1000/c", "10.1000/e"])
             self.rows("network", "10.1000/seed", "pmid:8", "--show", "citing")
             self.assertIn("not in Semantic Scholar: pmid:8", self.err)
@@ -1002,13 +1004,15 @@ class PapersTest(unittest.TestCase):
         self.assertIn("with DNA", self.run_cli("tidy", bib)[1].replace("Mapping DNA", "with DNA"))
 
     def test_holes_in_a_styled_citation(self):
-        text = "Card, D. (1993). Minimum Wages (, Ed.). NBER. Pinheiro, J. (1999). nlme [Data set]. In (Editor), CRAN: Packages."
-        with mock.patch.object(Sources, "on_doi", lambda self, *_: self.reply(text)):
-            self.assertEqual(self.run_cli("cite", "10.1000/good", "--style", "apa")[1],
-                             "Card, D. (1993). Minimum Wages. NBER. Pinheiro, J. (1999). nlme [Data set]. In CRAN: Packages.\n")
+        with mock.patch.object(Sources, "on_doi", lambda self, *_: self.reply("Card, D. (1993). Minimum Wages (, Ed.). NBER.")):
+            self.assertEqual(self.run_cli("cite", "10.1000/good", "--style", "apa-6th-edition")[1], "Card, D. (1993). Minimum Wages. NBER.\n")
+        for text, told in (("[1], Ed., \u201cEstimating,\u201d Science, 2015.", True), (", editor. Estimating. 2015.", True), ("[1] B. Edwards, Estimating.", False)):
+            with mock.patch.object(Sources, "on_doi", lambda self, *_: self.reply(text)):
+                self.run_cli("cite", "10.1000/good", "--style", "ieee", "--fresh")
+            self.assertEqual("left out the author" in self.err, told, text)
         text = "Berg, J. (2019). Trust. Games, 10(1), 1--9. https://doi.org/10.1000/GOOD--A doi:10.1000/A--B"
         with mock.patch.object(Sources, "on_doi", lambda self, *_: self.reply(text)):
-            self.assertEqual(self.run_cli("cite", "10.1000/good", "--style", "apa", "--fresh")[1],
+            self.assertEqual(self.run_cli("cite", "10.1000/good", "--style", "ieee", "--fresh")[1],
                              "Berg, J. (2019). Trust. Games, 10(1), 1\u20139. https://doi.org/10.1000/good--a doi:10.1000/A--B\n")
 
     def test_the_number_of_an_nber_paper(self):
@@ -1253,7 +1257,7 @@ class PapersTest(unittest.TestCase):
 
     def test_the_summary_counts_retracted_papers(self):
         self.rows("check", "10.1000/pulled", "10.1000/good", code=1)
-        self.assertIn("# 2 ok, 1 retracted", self.err)
+        self.assertIn("# 2 ok; of these 1 retracted", self.err)
 
     def test_a_publisher_note_is_no_abstract(self):
         note = "Minimum Wages: Comment by David Neumark. Published in volume 90, issue 5, pages 1362-1396 of American Economic Review"
@@ -1375,7 +1379,7 @@ class PapersTest(unittest.TestCase):
 
     def test_a_named_style_without_crossref(self):
         self.server.broken = {"/crossref": 500}
-        self.assertIn("Berg, J. (2019).", self.run_cli("cite", "10.1000/good", "--style", "apa")[1])
+        self.assertIn("Berg, J. (2019).", self.run_cli("cite", "10.1000/good", "--style", "ieee")[1])
         self.server.broken = {}
         late = crossref("10.1000/late", "Late", volume="3", **{"published-print": {"date-parts": [[2020]]}})
         with mock.patch.dict(REGISTRY, {"10.1000/late": late}):
@@ -2317,7 +2321,7 @@ class PapersTest(unittest.TestCase):
         self.assertIn("  author={Berg, Joyce},\n  title={Trust and reciprocity in small societies},\n", out)
         record, = json.loads(self.run_cli("cite", "10.1000/good", "--style", "csl")[1])
         self.assertEqual((record["id"], "reference" in record), ("10.1000/good", False))
-        self.assertEqual(self.run_cli("cite", "10.1000/good", "--style", "apa")[1],
+        self.assertEqual(self.run_cli("cite", "10.1000/good", "--style", "ieee")[1],
                          "Berg, J. (2019). Trust & more. PeerJ, 6. https://doi.org/10.1000/good\n")
         self.assertEqual(self.run_cli("cite", "10.9000/none", "10.1000/good")[0], 1)
         self.assertIn("no citation for: 10.9000/none", self.err)
@@ -2616,6 +2620,79 @@ class PapersTest(unittest.TestCase):
                 self.assertIn(f"title={{{wanted}}}", self.run_cli("cite", "10.1000/case", "--fresh")[1])
                 self.assertIn(f"TI  - {title}\n", self.run_cli("cite", "10.1000/case", "--style", "ris")[1])
 
+    def test_a_citation_in_apa_7(self):
+        def person(given, family, **more):
+            return {"given": given, "family": family, **more}
+
+        group, many = {"name": "Open Science Collaboration"}, [person(f"A{'-b' * (n == 1)}", f"Name{n}") for n in range(1, 22)]
+        journal = {"container-title": ["Science"], "volume": "349", "issue": "6251"}
+        for record, wanted in (
+                ({"author": [group], "article-number": "aac4716", **journal}, "Open Science Collaboration. (2019). Trust? Science, 349(6251), Article aac4716."),
+                ({"author": [person("Teck-Hua JM", "Ho"), person("Ludwig van", "Beethoven", suffix="Jr.")], "page": "1-12", **journal},
+                 "Ho, T.-H. J. M., & Beethoven, L. van, Jr. (2019). Trust? Science, 349(6251), 1\u201312."),
+                ({"author": many, "page": "e7", **journal}, ", ".join(["Name1, A.-B."] + [f"Name{n}, A." for n in range(2, 20)]) + ", \u2026 Name21, A. (2019). Trust? Science, 349(6251), Article e7."),
+                ({"author": [], "editor": [person("Edward", "Harcourt")], "type": "book", "container-title": ["A series"], "publisher": "OUP"}, "Harcourt, E. (Ed.). (2019). Trust? OUP."),
+                ({"editor": [person("Edward", "Harcourt"), person("Bo", "Li")], "type": "book-chapter", "container-title": ["A book"], "publisher": "OUP", "page": "3-20"},
+                 "Berg, J. (2019). Trust? In E. Harcourt & B. Li (Eds.), A book (pp. 3\u201320). OUP."),
+                ({"type": "book-chapter", "container-title": ["A book"], "page": "7-7"}, "Berg, J. (2019). Trust? In A book (p. 7)."),
+                ({"author": [], "issued": {"date-parts": [[None]]}, **journal}, "Trust? (n.d.). Science, 349(6251)."),
+                ({"author": [person("J.-P.", "Petit"), person("jie", "zhou"), {"name": ""}]}, "Petit, J.-P., & zhou, J. (2019). Trust?"),
+                ({"type": "posted-content", "publisher": "OSF", "version": {"version": "v1"}}, "Berg, J. (2019). Trust? (Version 1). OSF."),
+                ({"type": "dissertation", "publisher": "UNICAMP", "degree": ["Mestra em F\u00edsica"], "issued": {"date-parts": [[None]]}, "approved": {"date-parts": [[2016]]}},
+                 "Berg, J. (2016). Trust? [Master's thesis]. UNICAMP."),
+                ({"type": "dissertation", "degree": ["Doctorat \u00e8s Histoire", "PhD"]}, "Berg, J. (2019). Trust? [Doctoral dissertation]."),
+                ({"type": "dissertation"}, "Berg, J. (2019). Trust? [Thesis]."),
+                ({"type": "dataset", "publisher": "Zenodo", "version": "v1.2"}, "Berg, J. (2019). Trust? (Version 1.2) [Data set]. Zenodo.")):
+            with self.subTest(wanted), mock.patch.dict(REGISTRY, {"10.1000/apa": {**crossref("10.1000/apa", "Trust?"), **record}}):
+                self.assertEqual(self.run_cli("cite", "10.1000/apa", "--style", "apa", "--fresh")[1], wanted + " https://doi.org/10.1000/apa\n")
+        self.assertEqual(self.asked("doi"), [])
+
+    def test_the_last_page_of_a_record_from_jstor(self):
+        real = Sources.on_s2
+        for pages, got, told in (("488 - 500", "488--500", False), ("88-90", "488", True), (None, "488", True)):
+            with mock.patch.dict(REGISTRY, {"10.2307/1": crossref("10.2307/1", page="488")}), mock.patch.object(
+                    Sources, "on_s2", lambda handler, *_: handler.reply([{"journal": {"pages": pages}}]) if handler.body["ids"] == ["DOI:10.2307/1"] else real(handler, *_)):
+                self.assertIn(f"pages={{{got}}}", self.run_cli("cite", "10.2307/1", "--fresh")[1])
+            self.assertEqual("only the first page" in self.err, told, pages)
+        with mock.patch.object(papers, "s2_batch", return_value=[{"journal": {"pages": "488-500"}}]):
+            twice = [{"type": "article-journal", "DOI": "10.2307/1", "page": "488"} for _ in range(2)]
+            papers.add_last_pages(openalex.Run(), twice)
+        self.assertEqual([row["page"] for row in twice], ["488-500"] * 2)
+        self.assertNotIn("first page", self.run_cli("cite", "10.1000/good")[1] + self.err)
+
+    def test_a_note_in_place_of_a_reference(self):
+        """`not found` names the nearest record, and nothing for an invented reference."""
+        prospect = crossref("10.1000/prospect", "Prospect theory: an analysis of decisions", author=[{"family": "Kahneman"}, {"family": "Tversky"}], **{"is-referenced-by-count": 900})
+        copy = {**prospect, "DOI": "10.1000/copy", "is-referenced-by-count": 1}
+        self.server.lines = [copy, prospect, *[crossref(f"10.1000/{n}", "Something else") for n in range(4)], crossref("10.1000/sixth", "Research Synthesis, with more", author=[{"family": "Lindqvist"}])]
+        row, = self.rows("check", self.file("n.txt", "Kahneman & Tversky, prospect theory\n"), code=1)
+        self.assertEqual((row["verdict"], row["doi"], row["notices"]),
+                         ("not found", "", "nearest, perhaps another work: Prospect theory: an analysis of decisions (Kahneman, 2019) 10.1000/prospect"))
+        for line in ("Lindqvist (2019). Citation chasing doubles the yield of reviews. Research Synthesis, with more.", "Lindqvist & Tversky, prospect theory", "Kahneman, A. (2001). Citation chasing doubles the yield of reviews. Research Synthesis, 10(3), 1-19."):
+            row, = self.rows("check", self.file("n.txt", line + "\n"), code=1)
+            self.assertEqual((row["verdict"], row["notices"]), ("not found", ""))
+        row, = self.rows("check", self.file("n.txt", "Kahneman, Prospect theory: an analysis of decisions\n"))
+        self.assertEqual((row["verdict"], row["doi"]), ("ok", "10.1000/prospect"))  # of equal ones the most cited
+
+    def test_a_silent_host_is_asked_once(self):
+        """The same file under http and https, and other files there, would each wait as long again."""
+        self.server.works["10.1000/a"] = work(1, TITLE, "10.1000/a", locations=[{"is_oa": True, "pdf_url": f"{scheme}://silent.example/{n}.pdf"} for scheme in ("https", "http") for n in (1, 2)]
+                                              + [{"is_oa": True, "pdf_url": self.base + "/files/paper.pdf"}])
+        real, asked = papers.opener.open, []
+
+        def opened(request, timeout):
+            if "silent" not in request.full_url:
+                return real(request, timeout=timeout)
+            asked.append(request.full_url)
+            raise urllib.error.URLError(socket.timeout("timed out"))
+
+        with mock.patch.object(papers.opener, "open", opened), mock.patch.object(papers, "pdf_lines", return_value=[TITLE, "Berg"]):
+            row, = self.rows("read", "10.1000/a", "--folder", self.folder)
+        self.assertEqual((row["status"], len(asked)), ("full text", 1))
+        run = openalex.Run()
+        run.silent.add(self.base.removeprefix("http://"))  # a slow file of arXiv does not stop its service
+        self.assertTrue(papers.fetch(run, "arxiv_papers", "/html/1"))
+
     def test_old_dois_with_angle_brackets(self):
         for doi in ("10.1002/(sici)1096-987x(199803)19:4<377::aid-jcc1>3.0.co;2-p", "10.1002/x(199601)63:25+<s26::aid-jcb5>3.0.co;2-y",
                     "10.1175/1520-0493(1998)126<1234:abc>2.0.co;2", "10.1002/(sici)1099-1220(199905/06)5:3<>1.0.co;2-2",
@@ -2636,7 +2713,8 @@ class PapersTest(unittest.TestCase):
         for part in ("@techreport{berg2019limits,", "author={Berg, Joyce}", "title={The limits of trust}", "howpublished={A series}", "url={https://example.org/p}", "pages={3--9}"):
             self.assertIn(part, out)
         self.assertIn("WARNING: W5 has no DOI", self.err)
-        self.assertEqual(self.run_cli("cite", "W5", "--style", "apa")[0], 1)
+        self.assertEqual(self.run_cli("cite", "W5", "--style", "apa")[1], "Berg, J. (2019). The limits of trust. A series. https://example.org/p\n")
+        self.assertEqual(self.run_cli("cite", "W5", "--style", "ieee")[0], 1)
         self.assertIn("no citation for: W5", self.err)
 
     def test_identifiers(self):
