@@ -8,6 +8,7 @@ PAPERS_LIVE=1 also asks the real sources (free, about 25 requests).
 import collections
 import contextlib
 import csv
+import datetime
 import gzip
 import io
 import json
@@ -446,9 +447,9 @@ class PapersTest(unittest.TestCase):
         long, normal = (row["abstract"] for row in self.rows("rank", table, "--columns", "title,abstract"))
         self.assertEqual(normal, texts["Normal"])
         self.assertLess(len(long), 6_100)
-        self.assertRegex(long, r"x \[194,000 more characters, --out FILE keeps them\]$")
+        self.assertRegex(long, r"x \[194,000 more characters, --out FILE keeps more\]$")
         self.run_cli("rank", table, "--out", self.folder / "ranked.csv")
-        self.assertIn(texts["Long"], (self.folder / "ranked.csv").read_text())
+        self.assertIn("x" * 100_000 + " [100,000 more", (self.folder / "ranked.csv").read_text())
 
     def test_and_beside_or_needs_brackets(self):  # the sources read `a OR b AND c` differently
         for query in ("a OR b AND c", "a b OR c", "a OR b NOT c", "x AND (a OR b c)"):
@@ -570,10 +571,10 @@ class PapersTest(unittest.TestCase):
 
     def test_network_shows_what_surrounds_the_seeds(self):
         log = self.folder / "log.md"
-        rows = self.rows("network", "10.1000/seed", "pmid:7", "arXiv:1706.03762", "--show", "citing", "--since", "2024", "--title", "trust game",
+        rows = self.rows("network", "10.1000/seed", "pmid:7", "arXiv:1706.03762", "--show", "recent", "--since", "2024", "--title", "trust game",
                          "--log", log, "--columns", "id,title,year,doi,oa_url,is_retracted,cited_by_count,abstract,found_in")
         self.assertEqual(self.server.tools, [
-            ("explore_citation_network", {"seeds": ["10.1000/seed", "pmid:7", "10.48550/arxiv.1706.03762"], "analysis": "similar", "limit": 100,
+            ("explore_citation_network", {"seeds": ["10.1000/seed", "pmid:7", "10.48550/arxiv.1706.03762"], "analysis": "recent", "limit": 100,
                                           "year_from": 2024, "title_all": ["trust", "game"]}),
             ("get_papers", {"ids": ["W2", "W3", "W1"]})])
         self.assertEqual([row["id"] for row in rows], ["W2", "W3", "W1"])  # the order of the view, not of the records
@@ -581,8 +582,66 @@ class PapersTest(unittest.TestCase):
         self.assertEqual({**rows[1]}, {"id": "W3", "title": "The paper with the number W3", "year": "2024", "doi": "10.1000/w3", "oa_url":
                          "https://example.org/x", "is_retracted": "True", "cited_by_count": "9", "abstract": "Text", "found_in": "inciteful"})
         self.assertRegex(self.err, "12,243 papers.*2026-12-28")
-        self.assertRegex(log.read_text(), r"inciteful citing \| `.*trust game.*2026-12-28.*` \| 2024- \| 12243 \| 3 \|")
+        self.assertRegex(log.read_text(), r"inciteful recent \| `.*trust game.*2026-12-28.*` \| 2024- \| 12243 \| 3 \|")
         self.assertEqual(self.asked("openalex"), [])  # the records are complete
+
+    def test_network_reads_the_works_that_cite(self):
+        """First those that cite most seeds, then those that build on one, then by citations a year."""
+        real, year = Sources.on_s2, datetime.date.today().year
+        lists = {"DOI:10.1000/seed": [("a", year - 9, 100), ("b", year, 20), ("c", year - 2, 1), ("old", 2001, 900), ("e", year, 0)], "PMID:7": [("c", year - 2, 1)]}
+
+        def on_s2(handler, rest, params):
+            if not rest.endswith("/citations"):
+                return real(handler, rest, params)
+            cited = lists.get(rest.removeprefix("paper/").removesuffix("/citations"))
+            if cited is None:
+                return handler.reply({"error": "none"}, 404)
+            start = int(params["offset"])
+            part = [{"citingPaper": {"paperId": name, "title": f"Trust {name}", "year": when, "citationCount": n}, "isInfluential": name == "e"} for name, when, n in cited[start:start + 2]]
+            handler.reply({"data": part + [{"citingPaper": {"paperId": None}}], **({"next": start + 2} if len(cited) > start + 2 else {})})
+
+        seeds = ("10.1000/seed", "pmid:7", "--show", "citing")
+        with mock.patch.object(Sources, "on_s2", on_s2):
+            self.assertEqual([row["id"] for row in self.rows("network", *seeds)], [f"10.1000/{name}" for name in ("c", "e", "old", "b", "a")])
+            self.assertIn("5 works cite them", self.err)
+            self.assertEqual([row["id"] for row in self.rows("network", *seeds, "--since", "2010", "--title", "trust", "--limit", "2")], ["10.1000/c", "10.1000/e"])
+            self.rows("network", "10.1000/seed", "pmid:8", "--show", "citing")
+            self.assertIn("not in Semantic Scholar: pmid:8", self.err)
+        with mock.patch.object(Sources, "on_s2", lambda handler, *_: handler.reply({}, 429)):
+            self.assertEqual([row["id"] for row in self.rows("network", *seeds, "--fresh")], ["W2", "W3", "W1"])
+            self.assertIn("not all of these cite", self.err)
+
+    def test_the_journal_of_a_reference(self):
+        for given, registry, right in (
+                ("J. Econ. Behav. Organ.", "Journal of Economic Behavior & Organization", True), ("PNAS", "Proceedings of the National Academy of Sciences", True),
+                ("Proceedings of the National Academy of Sciences of the United States of America", "Proceedings of the National Academy of Sciences", True),
+                ("PLoS Medicine", "PLOS Medicine", True), ("Journal of Political Economy", "The Economic Journal", False), ("Nature", "Science", False),
+                ("Quarterly Journal of Economics", "Advances in Behavioral Economics", False), ("J. Polit. Econ.", "Journal of Public Economics", False),
+                ("Proc Natl Acad Sci U S A", "Proceedings of the National Academy of Sciences", True), ("Journal of the American Medical Association", "JAMA", True),
+                ("British Medical Journal", "BMJ", True), ("REStud", "The Review of Economic Studies", True), ("F1000 Research", "F1000Research", True), ("Arch Otolaryngol Head Neck Surg", "Archives of Otolaryngology\u2013Head & Neck Surgery", True)):
+            self.assertEqual(papers.same_journal(given, registry), right, given)
+        record = crossref("10.1000/good", **{"container-title": ["The Economic Journal"]})
+        real = Sources.on_crossref
+        for name, text in (("j.bib", "@article{a, title={%s}, author={Berg, Joyce}, year={2019}, doi={10.1000/good}, journal={Nature}}" % TITLE),
+                           ("j.ris", f"TY  - JOUR\nTI  - {TITLE}\nAU  - Berg, Joyce\nPY  - 2019\nDO  - 10.1000/good\nJF  - Nature\nER  - \n"),
+                           ("j.csv", f"title,author,year,doi,publication title\n{TITLE},Joyce Berg,2019,10.1000/good,Nature\n")):
+            with mock.patch.object(Sources, "on_crossref", lambda handler, rest, params: handler.reply({"message": record}) if rest else real(handler, rest, params)):
+                row, = self.rows("check", self.file(name, text), "--fresh", code=1)
+            self.assertEqual((row["verdict"], row["notices"]), ("ok", "journal in the registry: The Economic Journal"), name)
+
+    def test_a_doi_of_another_paper(self):
+        self.server.lines = [crossref("10.1000/good")]
+        bib = self.file("w.bib", "@article{a, title={%s}, author={Berg, Joyce}, year={2019}, doi={10.1000/other}}" % TITLE)
+        other = crossref("10.1000/other", "Something else altogether", author=[{"family": "Li"}])
+        real = Sources.on_crossref
+        with mock.patch.object(Sources, "on_crossref", lambda handler, rest, params: handler.reply({"message": other}) if "other" in rest else real(handler, rest, params)):
+            row, = self.rows("check", bib, code=1)
+        self.assertIn("this title has the DOI 10.1000/good", row["notices"])
+
+    def test_letter_pairs_of_old_word_processors(self):
+        text = "The e\u00a4ect is signi\u2026cant and di\u00a4ers; we \u2026nd o\u00a2cial re\u2021ections of a\u00a4ected pupils, coe\u00a2 cients of sta\u00a4 for 5\u00a2 a day"
+        self.assertEqual(papers.text_lines(text), ["The effect is significant and differs; we find official reflections of affected pupils, coefficients of staff for 5\u00a2 a day"])
+        self.assertEqual(papers.text_lines("wait\u2026what"), ["wait\u2026what"])
 
     def test_a_review_report_is_no_paper(self):
         self.server.report = "W3"
@@ -1455,7 +1514,7 @@ class PapersTest(unittest.TestCase):
 
     def test_a_reference_to_the_working_paper_itself(self):
         self.server.lines = [crossref("10.1000/feds.1", type="journal-article", **{"container-title": ["Finance and Economics Discussion Series"]})]
-        self.server.broken = {"/openalex": 429}
+        self.server.broken = {"/openalex": 429, "/s2": 404}
         for journal, told in (("Finance and Economics Discussion Series", False), ("Journal of Trust", True)):
             bib = self.file("a.bib", f"@article{{a, title={{{TITLE}}}, author={{Berg, Joyce}}, journal={{{journal}}}, year={{1990}}, volume={{7}}}}")
             row, = self.rows("check", bib, "--fresh", code=1)
@@ -1511,9 +1570,9 @@ class PapersTest(unittest.TestCase):
         self.assertIn("land 5\n6\nland 6", "\n".join(papers.text_lines(ranks)))
 
     def test_a_number_in_words(self):
-        text = "Thirty-six percent of replications and eighteen of ninety seven studies had significant results"
+        text = "Thirty-six percent of 11, 600 replications and eighteen of ninety seven studies had significant results"
         (self.folder / "a.txt").write_text(text)
-        for claim, verdict in (("36% and 18 of 97", "found"), ("46%", "number not in quote: 46")):
+        for claim, verdict in (("36% of 11,600 and 18 of 97", "found"), ("46%", "number not in quote: 46")):
             (self.folder / "e.csv").write_text(f'file,quote,claim\na.txt,"{text}","{claim}"\n')
             self.assertEqual(self.rows("quotes", self.folder / "e.csv", code=verdict != "found")[0]["verdict"], verdict)
         self.assertEqual(papers.in_words("Five hundred people in the twenty-first century, no one, one hundred and twenty, twenty-five thousand"), set())

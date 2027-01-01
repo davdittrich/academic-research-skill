@@ -95,6 +95,7 @@ MISSING = 20  # works named that several papers of a map cite, and that are not 
 TEAM = 3  # papers joined by shared authors that papers map names
 LARGEST = 80_000_000  # bytes read of one answer
 CITERS = 300  # citing works read by papers similar
+S2_BATCH = 500  # papers of one request
 CITATIONS = 9_999  # Semantic Scholar cuts an answer here without a word
 SINGLE = 15  # records that Crossref gives faster one by one (0.4 s each) than in one list (5 to 19 s)
 LISTS = 50  # works in one request for reference lists or registry records; Semantic Scholar cuts longer answers without a word
@@ -1135,8 +1136,8 @@ def reference_lists(run, works):
     return lists, names
 
 
-def similar(run, args):
-    """Papers that are cited together with the seeds, from the reference lists of Semantic Scholar and Crossref."""
+def s2_names(run, args):
+    """{identifier as given: its name in Semantic Scholar, or None}."""
     names = {}
     for raw in openalex.given_ids(args):
         ids = identify(raw)
@@ -1146,7 +1147,58 @@ def similar(run, args):
             except Fail as problem:
                 run.warn(f"{raw}: {problem}")
         names[raw] = next((f"{kind.upper()}:{str(ids[kind]).removeprefix('PMC')}" for kind in reversed(IDS) if ids.get(kind)), None)
+    return names
 
+
+def citing(run, args):
+    """(line for the log, rows) of the works that cite the seeds: first those that cite most of them, then those that build on them, then by citations a year."""
+    def citers(name):
+        works, start = [], 0
+        while start is not None and start < CITATIONS:
+            answer = fetch_json(run, "s2", f"/paper/{urllib.parse.quote(name)}/citations", {
+                "fields": "title,year,citationCount,isInfluential", "offset": start, "limit": min(1000, CITATIONS - start)}, needs="data")
+            works += [{**link["citingPaper"], "builds_on": bool(link.get("isInfluential"))} for link in answer["data"] if link["citingPaper"].get("paperId")]
+            start = answer.get("next")
+        if start:
+            run.warn(f"Semantic Scholar gives only {CITATIONS:,} of the works that cite {name}")
+        return works
+
+    names, works, seeds, lost = s2_names(run, args), {}, collections.Counter(), []
+    for raw, name in names.items():
+        try:
+            found = citers(name) if name else None
+        except Fail as problem:
+            if not absent(problem):
+                raise
+            doi = name.removeprefix("DOI:").lower()
+            number = s2_by_title(run, [doi]).get(doi) if name.startswith("DOI:") else None
+            found = citers(number) if number else None
+        if found is None:
+            lost.append(raw)
+        for work in found or []:
+            works[work["paperId"]] = {**work, "builds_on": work["builds_on"] or work["paperId"] in works and works[work["paperId"]]["builds_on"]}
+            seeds[work["paperId"]] += 1
+    if lost:
+        run.warn(f"not in Semantic Scholar: {' '.join(lost)}")
+    if len(lost) == len(names):
+        raise Fail("Semantic Scholar knows no seed")
+    this_year, words = datetime.date.today().year, [key(word) for word in (args.title or "").split()]
+
+    def rank(number):
+        work = works[number]
+        return -seeds[number], not work["builds_on"], -(work.get("citationCount") or 0) / max(this_year - (work.get("year") or this_year) + 1, 1)
+
+    wanted = sorted((number for number, work in works.items()
+                     if (args.since or 0) <= (work.get("year") or this_year) <= (args.until or math.inf) and all(word in key(work.get("title")) for word in words)), key=rank)
+    best = wanted[:S2_BATCH if args.exclude else args.limit]
+    rows = [s2_row(paper) for paper in (s2_batch(run, best, S2_FIELDS) if best else []) if paper]
+    tell(f"s2 citations: {len(works):,} works cite them, best {len(rows)} of {len(wanted):,} that fit")
+    return ("s2 citations", f"cite {' '.join(names)}{f', title: {args.title}' if args.title else ''}", len(wanted), len(rows)), rows
+
+
+def similar(run, args):
+    """Papers that are cited together with the seeds, from the reference lists of Semantic Scholar and Crossref."""
+    names = s2_names(run, args)
     asked = [raw for raw in names if names[raw]]
 
     def cited(ids):
@@ -1173,7 +1225,7 @@ def similar(run, args):
     if empty := sum(not members for members in lists.values()):
         run.warn(f"{empty} of {len(citing)} citing works have no reference list in Semantic Scholar or Crossref")
     scores = openalex.cocited([{work, *members} for work, members in lists.items() if members], known)
-    order = sorted(scores, key=lambda work: (-scores[work][0], work))[:500]  # one request takes no more
+    order = sorted(scores, key=lambda work: (-scores[work][0], work))[:S2_BATCH]
     answers = s2_batch(run, order, S2_FIELDS) if order else []
     found = dict(zip(order, answers))
     others = {record["DOI"].lower(): crossref_row(record)
@@ -1226,10 +1278,18 @@ def seed(raw):
 
 def network(run, args):
     """One view of the papers that cite the seeds or are cited by them, and of their neighbours."""
+    most = S2_BATCH if args.show == "citing" else VIEW
+    if args.limit > most:
+        raise Fail(f"--limit is at most {most}")
+    if args.show == "citing":
+        try:
+            line, rows = citing(run, args)
+        except Fail as problem:
+            run.warn(f"{problem}. Inciteful stands in with works near the seeds: not all of these cite them, and {VIEW} are the most")
+        else:
+            return deliver(run, args, [line], [("s2-citations", rows)], args.limit)
     people_view = args.show in ("authors", "journals", "institutions")
     filters = {name: value for name, value in (("year_from", args.since), ("year_to", args.until), ("title_all", (args.title or "").split())) if value}
-    if args.limit > VIEW:
-        raise Fail(f"--limit is at most {VIEW}")
     if filters and args.show in ("similar", "cited"):
         raise Fail(f"--show {args.show} takes no --since, --until and --title")
     if people_view and (args.exclude or args.known or args.log):
@@ -1675,7 +1735,7 @@ APART = 8  # lines between two sections: affiliations and lists stand closer
 
 def text_lines(text):
     """The lines of a text without the running headers of its pages, with `[page N]` where it has pages and marked headings."""
-    pages = [[line.strip() for line in page.splitlines()] for page in (text or "").split("\f")]
+    pages = [[line.strip() for line in page.splitlines()] for page in with_letter_pairs(text or "").split("\f")]
     edges = []  # for each page: {place of a line at its edge: the forms in which other pages can have it}
     for number, page in enumerate(pages):
         full = [n for n, line in enumerate(page) if line]
@@ -1692,6 +1752,16 @@ def text_lines(text):
     lines = without_line_numbers(lines)
     marks = headings(lines)
     return [marks.get(n, "") + line for n, line in enumerate(lines) if line]
+
+
+def with_letter_pairs(text):
+    """Papers from Scientific Word give "signi\u2026cant e\u00a4ect": each sign stands for two or three letters."""
+    if not re.search(r"[a-z]\u00a4[a-z]", text):
+        return text
+    for sign, letters in ((r"(?<=[a-zA-Z])\u00a4", "ff"), (r"(?<=[a-zA-Z])\u00a2 ?(?=[a-z])", "ffi"),  # no word ends in ffi
+                          (r"(?<![^\sa-zA-Z(\u201c-])\u2026(?=[a-z])", "fi"), (r"(?<![^\sa-zA-Z(\u201c-])\u2021(?=[a-z])", "fl")):
+        text = re.sub(sign, letters, text)
+    return text
 
 
 def without_line_numbers(lines):
@@ -2056,7 +2126,7 @@ def read(run, args):
         if not lines:
             earlier = paper.get("working_paper") or ""
             row["note"] = "; ".join(filter(None, [
-                (scan := pdf if route == "own file" else paper.get("scan")) and f"no readable text in {scan}, probably a scan: look at its pages, or run OCR first",
+                (scan := pdf if route == "own file" else paper.get("scan")) and f"no readable text in {scan}, probably a scan: look at its pages, or run OCR (ocrmypdf -q --force-ocr IN.pdf OUT.pdf) and papers read OUT.pdf",
                 paper.get("strange") and f"a copy was left out, neither title nor author is at its start: {paper['strange']}",
                 paper.get("by_hand") and f"an open copy refuses programs, open it by hand: {paper['by_hand']}",
                 earlier and ("an earlier version, often free: https://doi.org/" if earlier.startswith("10.2139/")  # SSRN refuses programs
@@ -2113,7 +2183,7 @@ def figures(text, continental=False):
 MINUS = re.compile(r"(?<![\d%)\]\s])(\s*)\u2212\s+(?=\d)")  # PDF texts print "\u2212 0.11"; behind a number it is a minus between two
 
 
-ONES = ("one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen").split()
+ONES = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen".split()
 TENS = "twenty thirty forty fifty sixty seventy eighty ninety".split()
 
 
@@ -2176,7 +2246,7 @@ def quotes(run, args):
             verdict = "too short"
         else:
             verdict = "missing" if at < 0 or first is None else "found"
-        there = {*figures(quote), *figures(quote, True), *figures(MINUS.sub(r"\1-", quote)), *in_words(quote)}
+        there = {*figures(quote), *figures(quote, True), *figures(MINUS.sub(r"\1-", quote)), *figures(re.sub(r"(?<=\d), (?=\d{3}\b)", ",", quote)), *in_words(quote)}  # a PDF can give 11, 600
         claim = re.sub(r"(?<![\d.,])\d+\([a-zA-Z]\)", "", entry.get("claim") or "")  # 401(k) is a name
         other = min(([number for value, number in figures(claim, way).items() if value not in there] for way in (True, False)), key=len)
         if verdict == "found" and other:
@@ -2306,7 +2376,7 @@ def table_entry(row):
     if not ids and not row.get("title"):
         return reference(" ".join(row.values()))
     return {**row, "doi": "", **ids, "key": row.get("id") or row.get("input") or "", "author": (row.get("author") or row.get("authors") or "").split("; +")[0].replace("; ", " and "),
-            "year": row.get("year") or row.get("publication year") or ""}
+            "year": row.get("year") or row.get("publication year") or "", "source": row.get("source") or row.get("publication title") or row.get("source title") or ""}
 
 
 def read_references(args):
@@ -2324,7 +2394,7 @@ def read_references(args):
         text = text_of(item)
         if RIS.search(text):
             read = [{**{kind: row.get(kind) or "" for kind in IDS}, "key": "", "title": row["title"], "author": row["authors"].split("; +")[0].replace("; ", " and "),
-                     "year": str(row["year"] or ""), "volume": row["volume"], "pages": row["pages"]} for row in export_rows(ris(text), item)]
+                     "year": str(row["year"] or ""), "volume": row["volume"], "pages": row["pages"], "source": row["source"]} for row in export_rows(ris(text), item)]
         elif rows := next(filter(None, (cells(text.partition("\n")[0].lower() + "\n" + text.partition("\n")[2], name) for name in ("title", "doi", "id"))), None):
             read = list(map(table_entry, rows))
         else:
@@ -2516,12 +2586,14 @@ def facts(record):
     mark, title = split_mark(full)
     if extra and ":" in main:
         title = split_mark(main)[1]  # nobody cites a third level
+    within = record.get("container-title")
     return {"title": title, "mark": mark, "full": full, "names": names,
             "years": sorted(int(year) for year in years if year), "volume": first_number(record.get("volume")),
             "versions": record.get("type") in ("dataset", "software", "database")  # the manuals of R are a database
             and not (record.get("DOI") or "").startswith("10.1037/"),  # PsycEXTRA files papers as data
             "pages": {first_number(record.get(field)) for field in ("page", "article-number")} - {None},
-            "page": " or ".join(filter(None, (record.get(field) for field in ("page", "article-number"))))}
+            "page": " or ".join(filter(None, (record.get(field) for field in ("page", "article-number")))),
+            "journals": [untagged(name) for name in (within if isinstance(within, list) else [within]) if name]}
 
 
 # Groups: a bare ":" or ",", which can also stand before years; start; end. Not the days of a month (English or German).
@@ -2552,6 +2624,24 @@ def title_only(entry, title):
     """Is the line nothing but this title, perhaps with a year, an address or a DOI behind it?"""
     line = re.sub(rf"https?://\S+|(?:\b(?:dx\.)?doi(?:\.org/|:?\s*))?{DOI}", "", entry.get("raw") or "", flags=re.I)
     return any(key(part) in (key(title), key(title.split(":")[0])) for part in (line, re.sub(r"\b(?:1[6-9]|20)\d\d\W*$", "", line)) if key(part))
+
+
+def same_journal(given, name):
+    """Also "J. Econ. Behav. Organ.", "PNAS", "British Medical Journal" for BMJ, and a name with more words than the other."""
+    def words(text):
+        text = unicodedata.normalize("NFKD", re.sub(r"\(.*?\)|\[.*?\]|[\u2010-\u2015]", " ", text)).encode("ascii", "ignore").decode().lower()
+        return [word for word in re.findall(r"[a-z0-9]+", text) if word not in ("the", "of", "and", "for", "in", "on", "a", "an", "to", "u", "s", "usa", "lond", "london")]
+
+    def spells(short, letters):
+        left = iter(letters)
+        return short[0] == letters[0] and all(letter in left for letter in short)
+
+    def within(some, others):
+        left = iter(others)
+        return all(any(spells(word, other) for other in left) for word in some) or len(some) == 1 and spells(some[0], "".join(others))
+
+    one, two = words(given), words(name)
+    return not one or not two or within(one, two) or within(two, one)
 
 
 def compare(entry, known):
@@ -2727,7 +2817,7 @@ def found_in_s2(run, entry):
     for part in title_parts(entry):
         if paper := s2_match(run, part, S2_FIELDS):
             row = s2_row(paper)
-            record = {"title": row["title"], "issued": {"date-parts": [[row["year"]]]}, "DOI": row["doi"] if "doi" in row else "", "type": "",
+            record = {"title": row["title"], "issued": {"date-parts": [[row["year"]]]}, "DOI": row.get("doi", ""), "type": "",
                       "author": [{"family": name.split()[-1]} for author in paper.get("authors") or [] if (name := author.get("name") or "").strip()]}
             if fits(entry, record):
                 return record, ""
@@ -2952,6 +3042,13 @@ def check(run, args):
         if by_title and {"year", "first author"} <= {*wrong} and key(known["title"].split(":")[0]) not in key(entry.get("raw") or entry.get("title")):
             return {**dict.fromkeys(row, ""), "input": entry["key"], "verdict": "not found"}  # a similar title by others
         found = []
+        journal = entry.get("journal") or entry.get("journaltitle") or entry.get("source")
+        if journal and known["journals"] and not any(same_journal(journal, name) for name in known["journals"]):
+            found.append(f"journal in the registry: {known['journals'][0]}")  # no difference in the verdict: a journal has many names
+        if entry.get("doi") and not dead and "title" in wrong:
+            with suppress(Fail):  # only a hint
+                if (right := find_reference(run, entry, known_record)) and right.get("DOI") and not compare(entry, facts(right)):
+                    found.append(f"this title has the DOI {bare_doi(right['DOI'])}")
         if by_title and "first author" in wrong and not in_journal(entry) and "book" not in record.get("type", "").replace("book-review", ""):
             found.append("perhaps a review of the cited book")
         if by_title and wrong and is_working_paper(record) and in_journal(entry) and not SERIES.search(
@@ -3617,13 +3714,13 @@ def arguments(argv):
     eight = commands.add_parser("network", parents=[shared, finder], help="what surrounds known papers: later work, basic papers, reviews, people")
     eight.add_argument("ids", nargs="+", help="DOI, PMID (pmid:…), arXiv or OpenAlex ID; - reads stdin")
     eight.add_argument("--show", choices=VIEWS, default="similar",
-                       help="similar: linked by citations, in a second; citing: later work, first what cites most of them; cited: their references, "
+                       help="similar: linked by citations, in a second; citing: the works that cite them, first those that cite most of them or build on them, then by citations a year; cited: their references, "
                             "by fame; important: what the field around them rests on; recent: the same for the last 3 years; reviews: papers that "
                             "cite much of the field; authors, journals, institutions")
     eight.add_argument("--title", metavar="WORDS", help="each word must be in the title")
     eight.add_argument("--since", type=int, metavar="YEAR")
     eight.add_argument("--until", type=int, metavar="YEAR")
-    eight.add_argument("--limit", type=openalex.positive, default=50, help=f"50 if left out, {VIEW} at most")
+    eight.add_argument("--limit", type=openalex.positive, default=50, help=f"50 if left out, {VIEW} at most, {S2_BATCH} for citing")
     eight.add_argument("--columns", help=f"{columns}, else {BRIEF}")
     eight.set_defaults(run=network)
 

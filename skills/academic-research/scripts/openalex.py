@@ -46,6 +46,7 @@ TRIES = 6
 MAX_WAIT = 60
 KEEP = 24 * 3600  # seconds a saved answer stays valid
 ABSTRACT = 6_000  # characters printed; a few sources file a whole chapter as the abstract
+LONGEST = 100_000  # characters in a file: many programs refuse a CSV field above 131,072
 CITERS = 100  # citing works read per snowball seed
 CANDIDATES = 2_000  # ranked snowball candidates looked up at most
 SENTENCE = 1500  # characters that a search by meaning takes
@@ -428,8 +429,9 @@ def write(run, args, rows):
                 writer.writeheader()
             put = writer.writerow
         for row in rows:
-            if not args.out and len(text := row.get("abstract") or "") > ABSTRACT:
-                row = {**row, "abstract": f"{text[:ABSTRACT]} [{len(text) - ABSTRACT:,} more characters, --out FILE keeps them]"}
+            most = LONGEST if args.out else ABSTRACT
+            if len(text := row.get("abstract") or "") > most:
+                row = {**row, "abstract": f"{text[:most]} [{len(text) - most:,} more characters{'' if args.out else ', --out FILE keeps more'}]"}
             put(row)
             run.rows += 1
 

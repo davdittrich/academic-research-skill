@@ -190,3 +190,21 @@ Three more tasks on the same day, each by one agent with the skill, again withou
 | Decline of the Hanseatic League, a page | 124,000 | 191 | 10 references, 7 of them books |
 
 In the draft, `papers check` could only say `unknown` for the invented paper. It now asks Semantic Scholar when OpenAlex is silent: of 20 references from Crossref, 2 stayed `unknown`, not 11.
+
+## Four tasks with and without the skill
+
+On 2027-01-01 eight agents of one model did four tasks, each once with the skill and once without any. The daily OpenAlex budget of the key was used up, so the skill worked without OpenAlex. The agents without it still had the small free budget of the network.
+
+| Task | Tokens with / without | Seconds with / without | Result with / without |
+|---|---|---|---|
+| Check a bibliography of 12 with 6 planted errors, a retracted paper and a preprint | 79,000 / 96,000 | 77 / 65 | All found / all found |
+| Table of studies: money for COVID-19 vaccination | 135,000 / 171,000 | 224 / 375 | 31 / 41 studies |
+| Ten later papers that matter for a known one | 107,000 / 121,000 | 190 / 88 | 8 papers are the same |
+| For and against smaller classes, with quotes | 104,000 / 124,000 | 269 / 166 | Same answer |
+
+With the skill the agents used 17% fewer tokens in all and 10% more time. What the runs showed, and what changed:
+
+- **Studies.** 9 of the 11 studies that the skill's agent lacked stood in its own search results. It had filtered 1,367 rows with a list of words. In the order of `papers rank`, with a mark for each row read, the first 100 rows hold 39 of the 47 rows with a study that either agent found. The quick way now says so.
+- **Later papers.** `papers network --show citing` gave 99 works near the seed, none of the 12 papers that the two agents named. It now reads the list of citing works from Semantic Scholar: 8 of the 12 are in its first 265 of 1,831.
+- **Bibliography.** `papers check` called an article right that stood under a wrong journal. It now names the journal of the registry when it is another one: for 16 of 1,108 entries in real BibTeX files, of which 9 have the DOI of a reprint in a book and 3 another name of the right journal. Of 3,027 names and short forms from PubMed it takes 42 for another journal, mostly after a change of name, so this is a notice and not a verdict.
+- **Quotes.** One paper had "signi…cant" and "e¤ect" in 453 places, from an old word processor. `papers read` now writes the letters. 300 other PDF files stayed the same.

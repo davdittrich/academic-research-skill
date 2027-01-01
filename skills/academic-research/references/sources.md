@@ -52,19 +52,19 @@ papers search '(payment OR reward) AND "blood donation"' --own meaning="does pay
 
 ## Around known papers: `network`, `path`, `map`
 
-`papers network` and `papers path` ask [Inciteful](https://incitefulmed.com/academic/mcp), a free server for the citation graph of OpenAlex. It needs no key and does not use up the OpenAlex budget. An answer takes seconds, with two requests; missing abstracts come from Europe PMC. The first use of much cited seeds can take a minute or more.
+`papers network --show citing` asks Semantic Scholar. The other views and `papers path` ask [Inciteful](https://incitefulmed.com/academic/mcp), a free server for the citation graph of OpenAlex. It needs no key and does not use up the OpenAlex budget. An answer takes seconds, with two requests; missing abstracts come from Europe PMC. The first use of much cited seeds can take a minute or more.
 
 | `--show` | What it ranks | Use |
 |---|---|---|
 | `similar` | Works linked with the seeds by shared references and shared citations | A quick look, in seconds. `papers similar` finds more, in up to two minutes |
-| `citing` | Works that cite the seeds: first those that cite most of them, seeds with few citations count more | Later work; with `--since` the new work |
+| `citing` | All works that cite the seeds: first those that cite most of them, then those that Semantic Scholar marks as building on them, then by citations a year. Up to 500 rows. Behind a WARNING, Inciteful gave works near the seeds, which need not cite them | Later work; with `--since` the new work, with `--title` one side of a much cited paper |
 | `cited` | The references of the seeds, by all their citations | Earlier work |
 | `important` | PageRank in the network two steps around the seeds: works cited by much cited works | What the field rests on. Old papers lead, some from beside the topic |
 | `recent` | The same, only the last three years | |
 | `reviews` | Works that cite many papers of this network | Reviews, but also theses and books |
 | `authors`, `journals`, `institutions` | Their number of papers in the network; `weight` is the sum of PageRank over these | Who writes much on it. One famous paper gives a high `weight`. The `id` works in `oa list works --filter author.id:A…` |
 
-Take 3 to 20 seeds from one topic: seeds from two topics give a network of both. A seed with more than 10,000 citations is not followed to the works that cite it; a warning says so. `--title` looks in titles only. At most 100 rows. New papers without a Crossref DOI are missing. If the service does not answer, use `papers similar` or `oa snowball`.
+Take 3 to 20 seeds from one topic: seeds from two topics give a network of both. A seed with more than 10,000 citations is not followed to the works that cite it; a warning says so. `--title` looks in titles only. At most 100 rows, 500 for `citing`. New papers without a Crossref DOI are missing. If the service does not answer, use `papers similar` or `oa snowball`.
 
 `papers map` takes the reference lists of all papers from OpenAlex, or from Semantic Scholar and Crossref when OpenAlex refuses. It names the 20 works that most of them cite and that are not among them: about one in six fits, so judge them. Papers without any line are off the topic, new, or without a reference list; the script tells these apart.
 
@@ -94,7 +94,7 @@ Not used: the search of MPRA and of EconPapers (`robots.txt` closes both to prog
 
 - A title may differ from the registry in up to a tenth of its letters. So one changed word in a long title can pass: compare the `title` column with your line where it matters.
 - It reads BibTeX, RIS, PubMed exports, CSV files of this skill, Zotero or Scopus, and plain text with one reference in each line, in UTF-8 or the older Windows encoding. For a PDF or Word file, copy the list into a text file first.
-- It compares title, year, first author, volume and first page with the registry. A title that is only similar, by others and in another year, counts as `not found`. `differs` gives the volume and pages that the registry has. In a plain line it compares no volume, and the first page only when the line gives a range (`67-81`). It does not compare the other authors, the name of the journal (too many short forms) or the last page. When both year and first author differ, it found another work with this title, or the reference is invented: search for the title and the author. `notices` says when the match is a working paper in place of the cited article, or perhaps a review of the cited book.
+- It compares title, year, first author, volume and first page with the registry. A title that is only similar, by others and in another year, counts as `not found`. `differs` gives the volume and pages that the registry has. `journal in the registry` in `notices` does not change the verdict: it is a wrong journal, a reprint in a book, or another name of the right one. In a plain line it compares no journal and no volume, and the first page only when the line gives a range (`67-81`). It does not compare the other authors or the last page. When a DOI leads to another paper, `notices` gives the right one if it finds it. When both year and first author differ, it found another work with this title, or the reference is invented: search for the title and the author. `notices` says when the match is a working paper in place of the cited article, or perhaps a review of the cited book.
 - A reference without volume, pages or journal can be a book. When OpenAlex and Crossref have none that fits, the script asks [Open Library](https://openlibrary.org) for the title and the first author, and accepts the year of any edition. Such a row has no `doi`. Where Open Library has no subtitle, `notices` says so: look for it yourself.
 - `same paper as` in `notices` names entries that lead to one DOI, or to a working paper and its article. Two chapters that carry the DOI of their book are named too.
 - `ok` says that the paper exists as cited. It does not say that the paper supports your statement: see [claims.md](claims.md).
