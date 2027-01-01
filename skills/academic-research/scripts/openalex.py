@@ -47,6 +47,7 @@ KEEP = 24 * 3600  # seconds a saved answer stays valid
 ABSTRACT = 6_000  # characters printed; a few sources file a whole chapter as the abstract
 CITERS = 100  # citing works read per snowball seed
 CANDIDATES = 2_000  # ranked snowball candidates looked up at most
+SENTENCE = 1500  # characters that a search by meaning takes
 
 WORK_FIELDS = (
     "id,doi,display_name,publication_year,type,cited_by_count,fwci,is_retracted,"
@@ -79,8 +80,6 @@ class Run:
 
     def note(self, page):
         meta = page.get("meta") or {}
-        if meta.get("timed_out"):
-            self.warn("the search ran out of time: count and rows are incomplete; narrow the query")
         if self.total is None:
             self.total = meta.get("count")
             self.oql = self.oql or (meta.get("x_query") or {}).get("oql")
@@ -199,7 +198,9 @@ def call(run, path, params=None, body=None):
                 run.costs.append(cost)
                 if left < math.inf:
                     run.left = min(left, math.inf if run.left is None else run.left)
-                if not (answer.get("meta") or {}).get("timed_out"):
+                if (answer.get("meta") or {}).get("timed_out"):
+                    run.warn("the search ran out of time: count and rows are incomplete; narrow the query")
+                else:
                     save_answer(file, raw)
                 if "meta" in answer:  # for afford(); a saved answer has no current budget
                     answer["meta"]["budget"] = cost, left, float(response.headers.get("X-RateLimit-Reset") or 0)
@@ -212,7 +213,8 @@ def call(run, path, params=None, body=None):
             spent = reason in ("daily_budget", "insufficient_credits", "not_enough_credits")
             retry = error.code == 429 and not spent or error.code >= 500 and reason != "query_timeout"
             problem = Fail(f"HTTP {error.code}: {message}", error.code)
-            asked = float(error.headers.get("Retry-After") or 0)
+            after = error.headers.get("Retry-After") or ""  # seconds, or a date
+            asked = int(after) if after.isdigit() else 0
             if not retry or asked > MAX_WAIT:
                 raise problem from None
             wait = max(wait, asked)
@@ -427,8 +429,10 @@ def write(run, args, rows):
 def locate(raw):
     """Map any identifier to (entity, API id)."""
     text = raw.strip()
-    text = re.sub(r"^https?://(?:api\.)?openalex\.org/(?:[a-z-]+/)?", "", text)
-    text = re.sub(r"^https?://(?:dx\.)?doi\.org/", "doi:", text)
+    text = re.sub(r"^(?:https?://)?(?:api\.)?openalex\.org/(?:[a-z-]+/)?", "", text)
+    text = re.sub(r"^(?:https?://)?(?:dx\.|www\.)?doi\.org/", "doi:", text)
+    text = re.sub(r"^https?://pubmed\.ncbi\.nlm\.nih\.gov/(\d+)/?$", r"pmid:\1", text)
+    text = re.sub(r"^https?://(?:www\.|export\.)?arxiv\.org/(?:abs|pdf|html)/(.+?)(?:\.pdf)?$", r"arxiv:\1", text)
     text = re.sub(r"^https?://(orcid|ror)\.org/", r"\1:", text)
     if re.match(r"10\.\d{4,}/", text):
         text = "doi:" + text
@@ -580,12 +584,19 @@ def fused(*rankings):
     return sorted(joined, key=joined.get, reverse=True)
 
 
+def topic(run, text):
+    """What a search by meaning takes of a text."""
+    if len(text) > SENTENCE:
+        run.warn(f"only the first {SENTENCE:,} characters of the topic are used")
+    return text[:SENTENCE]
+
+
 PAPERS = "type:!peer-review"  # a review report repeats the reference list of its paper
 
 
 def near(run, about, select="id", years=""):
     """The 50 works closest in meaning to a sentence."""
-    return call(run, "/works", {"search.semantic": about, "filter": PAPERS + years, "per_page": 50, "select": select})["results"]
+    return call(run, "/works", {"search.semantic": topic(run, about), "filter": PAPERS + years, "per_page": 50, "select": select})["results"]
 
 
 def citing(run, seed, years=""):
@@ -724,10 +735,12 @@ def by_year(run, path, params, total):
 
 
 def list_(run, args):
+    if args.group_by and args.sample:
+        raise Fail("--group-by takes no --sample: it counts all records")
     params = dict(pair.partition("=")[::2] for pair in args.param)
     is_work = args.entity == "works"
     scope = "search.title_abstract_keywords" if is_work and not args.full_text else "search"
-    for key, value in ((scope, args.search), ("search.semantic", args.semantic),
+    for key, value in ((scope, args.search), ("search.semantic", args.semantic and topic(run, args.semantic)),
                        ("filter", ",".join(args.filter)), ("sort", args.sort), ("group_by", args.group_by)):
         if value:
             params[key] = value
@@ -779,6 +792,21 @@ def oql(run, args):
     write(run, args, map(shape, walk(run, lambda **page: call(run, "/", body={**body, **page}), args.limit)))
 
 
+def log(args, lines, *merged):
+    """Append what a methods section needs: a row for each (source, query, hits, rows read), and the sum of several sources."""
+    today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M")
+    since, until = getattr(args, "since", None), getattr(args, "until", None)
+    span = f"{since or ''}-{until or ''}" if since or until else "all" if merged else ""  # a query of openalex.py holds its years
+    header = not Path(args.log).exists()
+    with open(args.log, "a", encoding="utf-8") as stream:
+        if header:
+            stream.write("| UTC | Source | Query as sent | Years | Hits | Read |\n|---|---|---|---|---|---|\n")
+        for name, query, total, count in lines:
+            stream.write(f"| {today} | {name} | `{' '.join(query.split()).replace('|', chr(92) + '|')}` | {span} | {'' if total is None else total} | {count} |\n")
+        for text in merged:
+            stream.write(f"| {today} | merged | {text} | | | |\n")
+
+
 def positive(text):
     value = int(text)
     if value < 1:
@@ -796,6 +824,7 @@ def arguments(argv):
     shape.add_argument("--columns", help="write only these columns, for example id,title,year")
     shared.add_argument("--fresh", action="store_true", help="ignore answers saved in the last 24 hours")
     shared.add_argument("--abstract", action="store_true", help="add the abstract to works")
+    shared.add_argument("--log", metavar="FILE", help="append date, query and hits of a search to this Markdown table, as papers.py does")
 
     one = commands.add_parser("list", parents=[shared], help="search, filter, sample or group one entity type")
     one.add_argument("entity", help="works, authors, institutions, sources, topics, funders, publishers, awards")
@@ -846,6 +875,8 @@ def main(argv=None):
     drop_old_answers()
     try:
         args.run(run, args)
+        if args.log and run.oql:
+            log(args, [(f"openalex {args.command}", run.oql, run.total, run.rows)])
     except (Fail, OSError) as problem:  # OSError: a file named by the user
         run.report()
         print(f"ERROR after {run.rows:,} rows: {problem}", file=sys.stderr)

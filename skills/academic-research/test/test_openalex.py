@@ -474,6 +474,58 @@ class OpenAlexTest(unittest.TestCase):
                 self.assertEqual(len(self.server.seen), 1)
                 self.assertIn("needs about $0.0009 more, $0.0005 is left; it refills in 2.0 h", self.err)
 
+    def test_a_long_topic_is_cut_and_named(self):
+        for argv in (["list", "works", "--semantic"], ["snowball", "W1", "W2", "--about"], ["expected", "--about"]):
+            self.server.near = {500: [60], 51: [60]}
+            with self.subTest(argv[0]):
+                self.server.seen.clear()
+                self.assertEqual(self.run_cli(*argv, "word " * 400)[0], 0, self.err)
+                sent, = [dict(pairs)["search.semantic"] for _, pairs, *_ in self.server.seen if "search.semantic" in dict(pairs)]
+                self.assertEqual(len(sent), 1500)
+                self.assertIn("WARNING: only the first 1,500 characters of the topic are used", self.err)
+
+    def test_a_timed_out_answer_is_named(self):
+        late = {"meta": {"count": 1, "timed_out": True}, "results": []}
+        for argv in (["snowball", "W1", "W2"], ["list", "works"]):
+            self.server.failures = [(200, {"meta": {"count": 1}, "results": [work(1), work(2)]}, {})] * (argv[0] == "snowball") + [(200, late, {})]
+            self.run_cli(*argv, "--fresh")
+            self.assertIn("WARNING: the search ran out of time", self.err, argv)
+
+    def test_addresses_are_identifiers(self):
+        for address, known in (("https://www.doi.org/10.1000/2", ("works", "doi:10.1000/2")), ("doi.org/10.1000/2", ("works", "doi:10.1000/2")),
+                               ("https://pubmed.ncbi.nlm.nih.gov/12/", ("works", "pmid:12")), ("openalex.org/W1", ("works", "W1")),
+                               ("https://arxiv.org/abs/1706.03762", ("works", "arxiv:1706.03762")),
+                               ("https://arxiv.org/pdf/1706.03762v5.pdf", ("works", "arxiv:1706.03762v5")),
+                               ("https://openalex.org/works/W1", ("works", "W1"))):
+            self.assertEqual(openalex.locate(address), known)
+
+    def test_a_date_in_retry_after(self):
+        self.server.failures = [(503, {"message": "busy"}, {"Retry_After": "Fri, 01 Jan 2027 10:00:00 GMT"})]
+        self.assertEqual(self.run_cli("list", "works", "--limit", "1")[0], 0, self.err)
+
+    def test_a_sample_has_no_groups(self):
+        self.assertEqual(self.run_cli("list", "works", "--sample", "5", "--group-by", "type")[0], 1)
+        self.assertIn("--group-by takes no --sample", self.err)
+        self.assertEqual(self.server.seen, [])
+
+    def test_log_of_a_query(self):
+        log = self.cache.parent / "log.md"
+        self.server.near = {500: [60], 51: [60]}
+        self.run_cli("snowball", "W1", "W2", "--log", str(log))
+        self.run_cli("expected", "--about", "kelp|trust", "--since", "2024", "--log", str(log))
+        self.run_cli("list", "works", "--log", str(log), "--limit", "3")
+        self.run_cli("oql", "get works", "--log", str(log), "--limit", "3")
+        self.run_cli("get", "W7", "--log", str(log))  # no search
+        text = log.read_text(encoding="utf-8")
+        self.assertEqual(text.count("| UTC |"), 1)
+        self.assertRegex(text, r"\| openalex snowball \| `works close to 2 seeds: W1 W2.*` \|  \| \d+ \| \d+ \|\n")
+        self.assertRegex(text, r"\| openalex expected \| `.*kelp\\\|trust` \| 2024- \|")
+        self.assertRegex(text, r"\| openalex oql \| `get works \(full\)` \|  \| 25000 \| 3 \|")
+        self.assertEqual(len(text.splitlines()), 2 + text.count("| openalex "))
+        self.server.seen.clear()
+        self.run_cli("list", "works", "--sample", "5", "--log", str(log))
+        self.assertNotIn("None", log.read_text(encoding="utf-8"))
+
     def test_documented_commands_parse(self):
         commands = list(documented())
         self.assertGreater(len(commands), 30)

@@ -2,7 +2,7 @@
 
 `oa` stands for `python3 <skill directory>/scripts/openalex.py`.
 
-The count, cost, remaining budget, exact query and warnings go to stderr. A `WARNING` means rows are missing. `--fresh` ignores the answers saved in the last 24 hours.
+The count, cost, remaining budget, exact query and warnings go to stderr. A `WARNING` means rows are missing. `--fresh` ignores the answers saved in the last 24 hours. `--log search-log.md` appends date, query and hits to the table that `papers search --log` writes.
 
 ## Choose the route
 
@@ -64,6 +64,7 @@ oa get - --out papers.csv < dois.txt
 oa list works --filter primary_topic.id:T10878 --sample 500 --seed 42 --out sample.csv
 
 # Tables
+# The span of years stands right behind "year" or before "by": ... by year since 2015 and type
 oa oql "get the count, mean FWCI and percent open access of [MIT](I63966007)'s works by year since 2020"
 oa list works --filter authorships.institutions.lineage:I63966007 --filter publication_year:2024 --group-by primary_topic.field.id
 ```
@@ -72,6 +73,8 @@ oa list works --filter authorships.institutions.lineage:I63966007 --filter publi
 
 - **Search or filter.** A person's name in `--search` on works finds papers that mention the name. Use `authorships.author.id` for papers the person wrote.
 - **Search scope.** `--search` on works covers title, abstract and keywords. `--full-text` adds the full text and many passing mentions: "trust game" AND culture gives 4,003 works in place of 75. Use it to find who uses a method or a dataset.
+- **Two counts of one topic.** `oa oql` and `oa list` search different fields, so their counts differ (871 and 987 in one test). Use one of them for all numbers of a comparison and name it. Both count theses, data sets and book reviews: for papers add `type:article|review`. The newest year is always incomplete.
+- **Long texts.** A search by meaning takes the first 1,500 characters. Put the question first.
 - **Order.** Without `--sort`, the best 100 matches come first, judged by relevance. With `--sort cited_by_count:desc`, loosely related famous papers come first.
 - **Institution.** `authorships.institutions.lineage` includes hospitals, labs and other sub-units. `authorships.institutions.id` is the exact unit only.
 - **Topic.** `primary_topic.id` gives each work one topic. `topics.id` matches up to three. Say which one you used.

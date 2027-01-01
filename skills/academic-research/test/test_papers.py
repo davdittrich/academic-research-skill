@@ -5,6 +5,7 @@
 PAPERS_LIVE=1 also asks the real sources (free, about 25 requests).
 """
 
+import collections
 import contextlib
 import csv
 import gzip
@@ -980,6 +981,163 @@ class PapersTest(unittest.TestCase):
         self.rows("check", "10.1000/pulled", code=1)
         self.assertIn("LOOK: 1 of 1: ", self.err)
         self.assertNotIn("ERROR", self.err)
+
+    def test_labels_of_the_map_stay_inside(self):
+        rows = [{"id": f"W{n}", "title": "T", "year": 2000 + n, "cited_by_count": n, "doi": "", "is_retracted": False} for n in range(20)]
+        page = papers.drawn(rows, ["Abellan-Perpinan-Martinez 2024"] * 20, [], collections.Counter(), collections.Counter(), list(range(20)))
+        places = [int(x) for x in re.findall(r'<text x="(-?\d+)" y="\d+">Abellan', page)]
+        self.assertTrue(places and all(0 <= x < 1160 - 6.5 * 30 for x in places), places)
+
+    # third round of improvements
+
+    def test_no_given_name_gets_lost(self):
+        def left(one, two):
+            bib = self.file("n.bib", "\n".join(f"@article{{{name}, author={{{author}}}, title={{{TITLE}}}, journal={{J}}, year={{1979}}}}"
+                                               for name, author in (("a", one), ("b", two))))
+            return self.run_cli("tidy", bib, "--dedupe", "--no-fix")[1]
+
+        for one, two in (("Smith, John", "Smith, J. A."), ("Smith, J. Albert", "Smith, John")):
+            self.assertEqual(left(one, two).count("@"), 2, one)
+        self.assertEqual(left("Smith, J. A.", "Smith, John A.").count("@"), 1)
+
+        # of two equally full spellings the one with the accent and the small letters stays
+        for plain, better in (("Muller, J.", "M\u00fcller, J."), ("Muller, J.", 'M{\\"u}ller, J.'), ("SMITH, JOHN", "Smith, John")):
+            for pair in ((plain, better), (better, plain)):
+                text = left(*pair)
+                self.assertEqual((text.count("@"), better in text), (1, True), pair)
+
+    def test_a_book_in_other_styles(self):
+        self.server.books = [{"title": "Nudge", "subtitle": "improving decisions about health", "author_name": ["Richard H. Thaler", "Cass R. Sunstein"], "first_publish_year": 2008},
+                             {"title": "Development as Freedom", "author_name": ["Amartya Sen"], "first_publish_year": 1999},
+                             {"title": "Econometric analysis of panel data", "author_name": ["Badi H. Baltagi"], "first_publish_year": 2001},
+                             {"title": "The selfish gene", "author_name": ["Richard Dawkins"], "first_publish_year": 1976, "publish_year": [1989]}]
+        self.server.lines = [crossref("10.1000/other", "Something else")]
+        for line in ("Thaler RH, Sunstein CR. Nudge: improving decisions about health. New Haven: Yale University Press; 2008.",
+                     "Sen, Amartya. Development as Freedom. Oxford University Press, 1999.",
+                     "Sen A. Development as Freedom. Oxford: Oxford University Press; 1999.",
+                     "Baltagi, B. H. (2001). Econometric analysis of panel data, 2nd ed. Wiley.",
+                     "Dawkins, R. (1989). The selfish gene (New ed.). Oxford University Press."):
+            with self.subTest(line):
+                self.assertEqual(self.run_cli("check", line)[0], 0, self.err)
+
+    def test_a_silent_open_library_is_named(self):
+        self.server.lines = [crossref("10.1000/review", "Thinking, fast and slow", author=[{"family": "Adkisson"}], issued={"date-parts": [[2012]]})]
+        self.server.broken = {"/openlibrary": 503}
+        self.run_cli("check", "Kahneman, D. (2011). Thinking, fast and slow. Farrar, Straus and Giroux.")
+        self.assertRegex(self.err, "WARNING: Open Library did not answer.*Thinking, fast and slow")
+
+    def test_a_book_without_a_year(self):
+        self.server.books = [{"title": "Development as Freedom", "author_name": ["Amartya Sen"]}]
+        self.server.lines = [crossref("10.1000/other", "Something else")]
+        self.run_cli("check", "Sen, A. (1234). Development as Freedom. Oxford University Press.")
+        self.assertRegex(self.err, "WARNING: year not checked.*Development as Freedom")
+
+    def test_an_encoded_slash(self):
+        for address in ("https://www.scopus.com/inward/record.uri?eid=1&doi=10.1016%2fj.jebo.2020.01.001&partnerID=40&md5=abc",
+                        "https://doi.org/10.1016%2Fj.jebo.2020.01.001?via=ihub"):
+            self.assertEqual(papers.bare_doi(address), "10.1016/j.jebo.2020.01.001")
+
+    def test_a_scan_known_to_semantic_scholar(self):
+        with mock.patch.object(papers, "pdf_lines", lambda file: []):
+            row, = self.rows("read", "10.1000/s", "--folder", self.folder / "out")
+        self.assertIn("probably a scan", row["note"])
+
+    def test_a_year_that_is_no_number(self):
+        table = self.file("found.csv", "id,title,year,cited_by_count\nW1,One,n.d.,many\nW2,Two,2001.0,3\n")
+        self.assertEqual([(row["year"], row["cited_by_count"]) for row in self.rows("rank", table, "--columns", "id,year,cited_by_count")],
+                         [("", "0"), ("2001", "3")])
+
+    def test_map_with_crossref_alone(self):
+        found, out = self.file("found.csv", "id,doi,title,year\n10.1000/c3,10.1000/c3,One,2020\n10.1000/p9,10.1000/p9,Two,2010\n"), self.folder / "map.html"
+        self.server.broken = {"/openalex": 400, "/s2": 403}
+        self.assertEqual(self.run_cli("map", found, "--out", out)[0], 0, self.err)
+        self.assertEqual(out.read_text(encoding="utf-8").count("<path "), 1)
+        self.assertRegex(self.err, "WARNING: no reference lists from Semantic Scholar")
+
+    def test_map_leaves_out_excluded_works(self):
+        marks, out = self.file("marks.csv", "id,mark\nW1,include\nW2,include\n10.1000/w8,exclude\nW7,exclude\nW6,unsure\n"), self.folder / "map.html"
+        found = self.file("found.csv", "id,doi,title,year\nW1,10.1000/1,One,2019\nW2,10.1000/2,Two,2019\n10.1000/w8,10.1000/w8,Eight,2000\n"
+                          "W7,,Seven,2000\nW6,,Six,2000\nW5,,Five,2000\n")
+        self.server.network = [cites(1, "1", 5, 6, 7, 8, 9), cites(2, "2", 5, 6, 7, 8, 9)]
+        self.assertEqual(self.run_cli("map", found, "--marks", marks, "--out", out)[0], 0, self.err)
+        self.assertNotRegex(self.err, "by 2: 10.1000/w[78]")
+        self.assertRegex(self.err, r"by 2: 10.1000/w5 .*\(in your files, without a mark\)\n")
+        self.assertRegex(self.err, r"by 2: 10.1000/w6 .*\(in your files, unsure\)\n")
+        self.assertRegex(self.err, "by 2: 10.1000/w9 The work W9\n")
+
+    def test_network_orders_people_by_papers(self):
+        rows = [{"author_id": str(n), "author_name": f"N{n}", "num_papers": count, "total_page_rank": weight}
+                for n, count, weight in ((1, 1, 0.9), (2, 7, 0.2), (3, 7, 0.3))]
+        with mock.patch.object(papers, "inciteful", lambda *_, **__: {"rows": rows, "provenance": {}, "diagnostics": {}}):
+            self.assertEqual([row["id"] for row in self.rows("network", "10.1000/seed", "--show", "authors", "--limit", "2")], ["A3", "A2"])
+
+    def test_rank_leaves_out_the_twin(self):
+        found = self.file("found.csv", "id,doi,title,authors,year\n" + "".join(
+            f"10.1000/{name},10.1000/{name},{title},{who},2019\n" for name, title, who in (
+                ("paper", TITLE, "Joyce Berg"), ("draft", TITLE, "Joyce Berg"), ("other", TITLE, "Bo Li"), ("more", "Another thing altogether", "Bo Li"))))
+        marks = self.file("marks.csv", "id,mark\n10.1000/paper,include\n")
+        self.assertCountEqual([row["id"] for row in self.rows("rank", found, "--marks", marks)], ["10.1000/other", "10.1000/more"])
+        self.assertIn("1 left out, another version of an included paper: 10.1000/draft", self.err)
+        self.assertIn("2 to screen", self.err)
+        marks.write_text("id,mark,reason\n10.1000/draft,exclude,working paper\n")  # the article is still to judge
+        self.assertIn("10.1000/paper", [row["id"] for row in self.rows("rank", found, "--marks", marks)])
+
+    def test_two_versions_are_named_on_screen(self):
+        self.assertIn("same_title_as", self.rows("search", "trust")[0])
+
+    def test_an_unquoted_comma(self):
+        (self.folder / "a.txt").write_text("We asked 40 people, and most agreed with us.\n")
+        table = self.file("evidence.csv", "claim,quote,file\nAll, or most, agree,We asked 40 people,a.txt\n"
+                          '"All, or most, agree","We asked 40 people, and most agreed",a.txt,,\n')
+        rows = self.rows("quotes", table, code=1)
+        self.assertEqual([row["verdict"] for row in rows], ["more cells than columns: put quotation marks around a text with a comma", "found"])
+
+    def test_the_nearest_passage(self):
+        (self.folder / "a.txt").write_text("# Title\n[page 3]\nNothing here.\nIn all, payment reduced the number of dona-\ntions by 12% among women, not men.\nThe end.\n")
+        table = self.file("evidence.csv", 'quote,file\n"payment reduced the number of donations by 21% among women",a.txt\n'
+                          '"a sentence that nobody wrote anywhere",a.txt\n"payment reduced the number of dona",a.txt\n')
+        rows = self.rows("quotes", table, code=1)
+        self.assertEqual([row["verdict"] for row in rows], ["missing", "missing", "found"])
+        self.assertRegex(rows[0]["nearest"], r"^page 3, line 4: .*payment reduced the number of dona- tions by 12% among women")
+        self.assertEqual([row["nearest"] for row in rows[1:]], ["", ""])
+
+    def test_the_plan_of_a_long_question(self):
+        self.rows("search", "--sources", "meaning", "--own", "meaning=" + "trust " * 400)
+        self.assertEqual(len(next(params["search.semantic"] for params in self.asked("openalex") if "search.semantic" in params)), 1500)
+        self.assertRegex(self.err, "WARNING: only the first 1,500 characters")
+
+    def test_a_title_behind_a_list_of_names(self):
+        cases = {"Stokey, Nancy L., Robert E. Lucas Jr., and Edward C. Prescott. 1989. Recursive Methods in Economic Dynamics. Cambridge, MA: Harvard University Press.": "Recursive Methods in Economic Dynamics",
+                 "Kagel, John H., and Alvin E. Roth, eds. 1995. The Handbook of Experimental Economics. Princeton, NJ: Princeton University Press.": "The Handbook of Experimental Economics",
+                 "Gary S. Becker and Kevin M. Murphy. Social Economics in a Market. Cambridge, MA: Harvard University Press, 2000.": "Social Economics in a Market",
+                 "Smith J, Doe A. Trends in smoking among 15 to 24 year olds, 1990 to 2010. Lancet Public Health. 2020;5(5):e279-88.": "Trends in smoking among 15 to 24 year olds, 1990 to 2010",
+                 "Lee A. Learning in primary, secondary special ed classrooms. Wiley; 2001.": "Learning in primary, secondary special ed classrooms"}
+        for line, title in cases.items():
+            self.assertIn(title, papers.title_parts({"raw": line}))
+
+    def test_papers_without_authors_are_no_twins(self):
+        found = self.file("found.csv", "id,title,authors,year\nW1,Introduction to the special issue,,2019\nW2,Introduction to the special issue,,2001\n")
+        self.assertEqual([row["id"] for row in self.rows("rank", found, "--marks", self.file("marks.csv", "id,mark\nW1,include\n"))], ["W2"])
+
+    def test_the_nearest_passage_in_a_long_line(self):
+        cited = "(Smith et al., 2001, pp. 12-15; Doe & Roe, 1999, p. 3; Poe, 2003), F(1, 24) = 3.5, p < .05. " * 25
+        (self.folder / "a.txt").write_text(f"{cited}Payment reduced the number of blood donations by 12% among women. {'The long end of this paragraph has words only. ' * 20}\n")
+        row, = self.rows("quotes", self.file("e.csv", 'quote,file\nPayment reduced the number of blood donations by 21% among women,a.txt\n'), code=1)
+        self.assertIn("Payment reduced the number of blood donations by 12% among women.", row["nearest"])
+
+    def test_no_accent_gets_lost(self):
+        for one, two, count in (("M\u00fcller, H.", "Muller, Hans", 2), ("M\u00fcller, Hans and Nunez, Jose", "Muller, Hans and N\u00fa\u00f1ez, Jos\u00e9", 2),
+                                ("Muller, H.", "M\u00fcller, Hans", 1)):
+            entries = "\n".join(f"@article{{{name}, author={{{author}}}, title={{{TITLE}}}, journal={{J}}, year={{1979}}}}" for name, author in (("a", one), ("b", two)))
+            text = self.run_cli("tidy", self.file("n.bib", entries), "--dedupe", "--no-fix")[1]
+            self.assertEqual((text.count("@"), "M\u00fcller" in text), (count, True), one)
+
+    def test_a_map_without_a_gap_has_no_heading(self):
+        found = self.file("found.csv", "id,doi,title,year\nW1,10.1000/1,One,2019\nW2,10.1000/2,Two,2019\n10.1000/w8,10.1000/w8,Eight,2000\n")
+        self.server.network = [cites(1, "1", 8), cites(2, "2", 8)]
+        marks = self.file("marks.csv", "id,mark\nW1,include\nW2,include\n10.1000/w8,exclude\n")
+        self.assertEqual(self.run_cli("map", found, "--marks", marks, "--out", self.folder / "map.html")[0], 0, self.err)
+        self.assertNotIn("not among them", self.err)
 
     # similar
 

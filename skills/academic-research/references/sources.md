@@ -60,7 +60,7 @@ papers search '(payment OR reward) AND "blood donation"' --own meaning="does pay
 | `important` | PageRank in the network two steps around the seeds: works cited by much cited works | What the field rests on. Old papers lead, some from beside the topic |
 | `recent` | The same, only the last three years | |
 | `reviews` | Works that cite many papers of this network | Reviews, but also theses and books |
-| `authors`, `journals`, `institutions` | The sum of PageRank over their works | The column `papers` shows who writes much on it. The `id` works in `oa list works --filter author.id:A…` |
+| `authors`, `journals`, `institutions` | Their number of papers in the network; `weight` is the sum of PageRank over these | Who writes much on it. One famous paper gives a high `weight`. The `id` works in `oa list works --filter author.id:A…` |
 
 Take 3 to 20 seeds from one topic: seeds from two topics give a network of both. A seed with more than 10,000 citations is not followed to the works that cite it; a warning says so. `--title` looks in titles only. At most 100 rows; published review reports (`Peer Review #1 of …`) are left out. New papers without a Crossref DOI are missing. If the service does not answer, use `papers similar` or `oa snowball`.
 

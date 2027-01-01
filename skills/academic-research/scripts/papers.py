@@ -104,7 +104,7 @@ BATCH = 40  # identifiers in one Europe PMC query
 MOST = 1_000  # rows of one source
 COLUMNS = ("id", "title", "year", "authors", "source", "type", "cited_by_count", "doi", "pmid", "pmcid", "arxiv",
            "oa_url", "is_retracted", "found_in", "same_title_as", "abstract")
-BRIEF = "id,title,year,source,cited_by_count,found_in"
+BRIEF = "id,title,year,source,cited_by_count,found_in,same_title_as"
 IDS = ("doi", "pmid", "pmcid", "arxiv")
 SICI = r"\d\.\d\.[A-Za-z]{2};"  # follows the brackets in a DOI from before about 2002: <377::AID-JCC1>3.0.CO;2-P
 DOI = rf"10\.\d{{4,9}}/[^\s\"<>{{}}]+(?:<[^\s\"<>{{}}]*>{SICI}[^\s\"<>{{}}]+)?"
@@ -264,6 +264,7 @@ def refused(problem):
 def bare_doi(text):
     text = text or ""
     if text.startswith("http"):
+        text = re.sub("%2f", "/", text, flags=re.I)
         text = re.sub(r"(10\.\d{4,9}/[^\s?#&]*)[?#&]\S*", r"\1", text)  # what follows the DOI in an address
         text = re.sub(r"(10\.\d{4,9}/\S+?)(?:/(?:full|abstract|e?pdf|html|meta))+/?$", r"\1", text)
         text = re.sub(r"^(https?://(?:academic\.oup\.com/.*10\.\d{4,9}/.+(?=/\d+$)|link\.springer\.com/.+(?=\.pdf$))).*", r"\1", text)  # a number, or the kind of file
@@ -301,12 +302,12 @@ def identify(raw):
     return {}
 
 
-def plain(node, skip=("tex-math",)):
+def plain(node):
     """The text of an XML node on one line."""
     def parts(node):
         yield node.text or ""
         for child in node:
-            if local(child) not in skip:
+            if local(child) != "tex-math":
                 yield from parts(child)
             yield child.tail or ""
 
@@ -864,8 +865,6 @@ def joined(members):
 
 def details(run, rows):
     """Looked-up records for what the found ones lack: OpenAlex ID, citations, abstract."""
-    lists = []
-
     def batches(values, size):
         return [values[start:start + size] for start in range(0, len(values), size)]
 
@@ -891,8 +890,7 @@ def details(run, rows):
             return []
 
     with ThreadPoolExecutor(4) as workers:
-        lists += [(None, part) for part in workers.map(look, jobs)]
-    return lists
+        return [(None, part) for part in workers.map(look, jobs)]
 
 
 def source_of(file):
@@ -942,13 +940,21 @@ def listed_ids(files):
 MARKS = ("include", "unsure", "exclude")
 
 
+def whole(text):
+    """A number from a file that another program wrote: 2001.0, or n.d."""
+    try:
+        return int(float(text or 0))
+    except (ValueError, OverflowError):
+        return 0
+
+
 def screened(run, args):
     """The papers of the files, the marks as {id: (mark, reason)}, and for each paper the id of its mark or None."""
     lists = []
     for file in args.files:
         rows = table(file, "id", "title")
-        for row in rows:  # a file holds text only; other programs write 2001.0 and TRUE
-            row.update(year=int(float(row.get("year") or 0)) or None, cited_by_count=int(float(row.get("cited_by_count") or 0)),
+        for row in rows:  # a file holds text only; other programs write TRUE
+            row.update(year=whole(row.get("year")) or None, cited_by_count=whole(row.get("cited_by_count")),
                        is_retracted=(row.get("is_retracted") or "").lower() == "true")
         lists.append((Path(file).stem, rows))
     marks = {}
@@ -1007,11 +1013,16 @@ def rank(run, args):
     papers, marks, marked = screened(run, args)
     kinds = {mark: [n for n, name in enumerate(marked) if name and marks[name][0] == mark] for mark in MARKS}
     reasons = collections.Counter(marks[marked[n]][1] or "no reason" for n in kinds["exclude"])
-    left = [n for n, name in enumerate(marked) if name is None]
+    chosen = {(papers[n]["id"], surname(papers[n]["authors"])) for n in kinds["include"] if papers[n]["authors"]}
+    twins = {n for n, name in enumerate(marked) if name is None and any(
+        (other, surname(papers[n]["authors"])) in chosen for other in (papers[n].get("same_title_as") or "").split())}
+    left = [n for n, name in enumerate(marked) if name is None and n not in twins]
     dry = next((n for n, (mark, _) in enumerate(reversed(marks.values())) if mark == "include"), len(marks))
     why = f" ({', '.join(f'{reason} {count}' for reason, count in reasons.most_common())})" if reasons else ""
     print(f"# {len(papers):,} papers: {len(kinds['include'])} included, {len(kinds['unsure'])} unsure, {len(kinds['exclude'])} excluded{why}, "
           f"{len(left):,} to screen; {dry} in a row not included", file=sys.stderr)
+    if twins:
+        print(f"# {len(twins)} left out, another version of an included paper: {' '.join(papers[n]['id'] for n in sorted(twins))}", file=sys.stderr)
     order = left
     if kinds["include"]:
         texts = {n: openalex.word_counts({"display_name": f"{row['title']} {row['abstract']}"}) for n, row in enumerate(papers)}
@@ -1070,7 +1081,12 @@ def reference_lists(run, works):
     lists, names = {}, {}
     for start in range(0, len(works), LISTS):
         batch = works[start:start + LISTS]
-        for work, paper in zip(batch, s2_batch(run, batch, "externalIds,references.externalIds")):
+        try:
+            answers = s2_batch(run, batch, "externalIds,references.externalIds")
+        except Fail as problem:
+            run.warn(f"no reference lists from Semantic Scholar: {problem}")
+            answers = [None] * len(batch)
+        for work, paper in zip(batch, answers):
             lists[work] = {s2_name(other) for other in (paper or {}).get("references") or []} - {""}
             names[work] = s2_name(paper or {})
     for record in registered_works(run, [work for work in works if not lists[work]], "DOI,reference"):
@@ -1194,6 +1210,8 @@ def network(run, args):
     state = f"graph of {facts.get('recent_tier') or facts.get('graph_snapshot')}"
     print(f"# inciteful {args.show}: best {len(rows)}{f' in a network of {size:,} papers' if size else ''} | {state}", file=sys.stderr)
     if people_view:
+        print("# most papers first; weight: how central their papers are in the network, a single famous one can lead", file=sys.stderr)
+
         def number(row):  # as oa list takes it; 0 stands for unknown
             for name, letter in (("author_id", "A"), ("affiliation_id", "I")):
                 if str(row.get(name) or 0) != "0":
@@ -1202,7 +1220,8 @@ def network(run, args):
 
         openalex.write(run, args, [
             {"id": number(row), "name": row.get("author_name") or row.get("affiliation") or row.get("journal"), "papers": row["num_papers"],
-             "weight": round(row["total_page_rank"], 4)} for row in rows[:args.limit]])
+             "weight": round(row["total_page_rank"], 4)}
+            for row in sorted(rows, key=lambda row: (-row["num_papers"], -row["total_page_rank"]))[:args.limit]])
         return
     found = {row["id"]: row for row in map(inciteful_row, rows)}
     if found:
@@ -1252,6 +1271,7 @@ s.querySelectorAll('a').forEach(a=>{['mouseenter','focus'].forEach(e=>a.addEvent
 def citation_map(run, args):
     """A page with the papers of the files, or the included ones, and the citations between them."""
     papers, marks, marked = screened(run, args)
+    seen = {name: marks[mark][0] if mark else "without a mark" for paper, mark in zip(papers, marked) for name in numbers(paper)}
     if args.marks:
         papers = [paper for paper, name in zip(papers, marked) if name and marks[name][0] == "include"]
     if not papers:
@@ -1272,17 +1292,23 @@ def citation_map(run, args):
         place |= {names[work]: n for n, work in enumerate(works) if names.get(work)}  # there an article can bear the DOI of its preprint
     links = sorted({(n, place[other]) for n, members in lists.items() for other in members if place.get(other, n) != n})
     cited, citing = collections.Counter(b for _, b in links), collections.Counter(a for a, _ in links)
-    missing = collections.Counter(other for members in lists.values() for other in members if other not in place and re.match(r"10\.|https:", other))
+    missing = collections.Counter(other for members in lists.values() for other in members if other not in place and re.match(r"10\.|https:", other)
+                                  and seen.get(openalex.short(other).lower()) != "exclude")
     order = sorted(range(len(papers)), key=lambda n: (-cited[n], -papers[n]["cited_by_count"]))
     names = [f"{surname(paper['authors']).title() or 'No author'} {paper['year'] or ''}{' RETRACTED' if paper['is_retracted'] else ''}".strip()
              for paper in papers]
     base = ", ".join(f"{papers[n]['id']} {names[n]} ({cited[n]})" for n in order[:5] if cited[n])
     print(f"# map: {len(papers)} papers, {len(links)} citations between them; most cited here: {base or 'none'}", file=sys.stderr)
     if common := {work: count for work, count in missing.most_common(MISSING) if count > 1}:
-        print("# not among them, but cited by several of them:", file=sys.stderr)
+        told = []
         titles = named_works(run, common, known is not None)
         for work, count in common.items():
-            print(f"#   by {count}: {' '.join(titles.get(work) or [openalex.short(work)])}", file=sys.stderr)
+            name, title = titles.get(work) or (openalex.short(work), "")
+            mark = seen.get(name.lower()) or seen.get(openalex.short(work).lower())
+            if mark != "exclude":
+                told.append(f"#   by {count}: {name} {title or '(no title known)'}" + (f" (in your files, {mark})" if mark else ""))
+        if told:
+            print("# not among them, but cited by several of them:", *told, sep="\n", file=sys.stderr)
     if apart := [f"{papers[n]['id']} {names[n]}" for n in order if not cited[n] + citing[n] and lists.get(n)]:
         print(f"# no link to the others: {', '.join(apart)}", file=sys.stderr)
     if known is None:
@@ -1367,7 +1393,9 @@ def drawn(papers, names, links, cited, citing, order):
         parts.append(f'<path data-l="p{a} p{b}" d="M{x:.0f} {y:.0f}Q{(x + u) / 2:.0f} {(y + v) / 2 - 30:.0f} {u:.0f} {v:.0f}"/>')
     labels = {}  # the most cited first; one that would cover another is left out
     for n in order:
-        x, y, end = spot[n][0] + radius(n) + 2, spot[n][1] + 4, spot[n][0] + radius(n) + 2 + 6.5 * len(names[n])
+        x, y, long = spot[n][0] + radius(n) + 2, spot[n][1] + 4, 6.5 * len(names[n])
+        x = x if x + long < width else x - 2 * radius(n) - 4 - long  # at the right edge: on the other side
+        end = x + long
         if all(abs(y - other[1]) > 11 or x > other[2] or end < other[0] for other in labels.values()):
             labels[n] = x, y, end
     links_to = {n: f"https://doi.org/{paper['doi']}" if paper["doi"] else f"https://openalex.org/{paper['id']}" if re.fullmatch(r"W\d+", paper["id"])
@@ -1491,23 +1519,9 @@ def deliver(run, args, lines, lists, limit=None):
             run.warn(f"known papers not found: {' '.join(lost)}")
     new = [row for row in rows if not numbers(row) & read][:limit]
     if args.log:
-        log(args, lines, len(rows), len(new))
+        openalex.log(args, lines, f"{len(rows)} papers after removing duplicates, {len(new)} new")
     args.columns = args.columns or (None if args.out else BRIEF)
     openalex.write(run, args, new)
-
-
-def log(args, lines, merged, new):
-    """Append what a methods section needs."""
-    today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M")
-    since, until = getattr(args, "since", None), getattr(args, "until", None)
-    span = f"{since or ''}-{until or ''}" if since or until else "all"
-    header = not Path(args.log).exists()
-    with open(args.log, "a", encoding="utf-8") as stream:
-        if header:
-            stream.write("| UTC | Source | Query as sent | Years | Hits | Read |\n|---|---|---|---|---|---|\n")
-        for name, query, total, count in lines:
-            stream.write(f"| {today} | {name} | `{query.replace('|', chr(92) + '|')}` | {span} | {total} | {count} |\n")
-        stream.write(f"| {today} | merged | {merged} papers after removing duplicates, {new} new | | | |\n")
 
 
 # ---------------------------------------------------------------- read
@@ -1834,8 +1848,8 @@ def add_s2_texts(run, found, folder):
         if link and "doi.org/" not in link:
             part = {"links": [link]}
             one["route"], one["lines"] = full_text(run, part, folder, one["name"], one["troubles"])
-            if part.get("by_hand"):
-                one["paper"].setdefault("by_hand", part["by_hand"])
+            for note in part.keys() & {"by_hand", "scan"}:
+                one["paper"].setdefault(note, part[note])
 
     links = {}
     for start in range(0, len(missing), 500):
@@ -1907,7 +1921,6 @@ def read(run, args):
         used[name.lower()] += 1
         names[raw] = own, name if used[name.lower()] == 1 else f"{name}_{used[name.lower()]}"
     library = os.environ.get("LIBRARY_LINK", "")
-    failed = []
 
     def get(raw):
         """What `report` needs, or a finished row."""
@@ -1975,12 +1988,9 @@ def read(run, args):
         add_core_texts(run, pending)
     add_working_papers(run, pending)
     rows = [report(**one) if "lines" in one else one for one in found]
-    for row in rows:
-        if row["status"] not in ("full text", "PDF file"):
-            failed.append(row["input"])
     args.columns = None
     openalex.write(run, args, rows)
-    if failed:
+    if failed := [row["input"] for row in rows if row["status"] not in ("full text", "PDF file")]:
         run.warn(f"no full text for {len(failed)} of {len(rows)}: {' '.join(failed)}")
 
 
@@ -2006,6 +2016,20 @@ def figures(text, continental=False):
     return {float(number.replace(",", "")): number for number in found if re.match(r"-?\.?\d", number)}
 
 
+def nearest(quote, text, starts, lines):
+    """(line, passage) of the text where the longest part of a quote stands, or None when that is no more than a few words."""
+    quoted, size, at = essence(quote), 14, None
+    for start in range(len(quoted)):
+        while start + size < len(quoted) and (place := text.find(quoted[start:start + size + 1])) >= 0:
+            size, at = size + 1, max(place - start, 0)  # where the quote would begin
+    if at is None:
+        return None
+    line = bisect.bisect_right(starts, at)
+    passage = " ".join(part for part in lines[line - 1:line + 9] if not PAGE.fullmatch(part))
+    spot = re.search(r"[\W_]*".join(map(re.escape, text[at:at + 14])), passage, re.I)
+    return line, passage[max(spot.start() - 30, 0) if spot else 0:][:len(quote) + 150].strip()
+
+
 def quotes(run, args):
     texts, bad = {}, 0
     folder = Path(args.table).parent
@@ -2024,8 +2048,8 @@ def quotes(run, args):
                 turn = PAGE.fullmatch(line)
                 pages.append(turn[1] if turn else pages[-1])
                 text += "" if turn else essence(line)
-            texts[name] = path, starts, pages, text
-        path, starts, pages, text = texts[name]
+            texts[name] = path, starts, pages, text, lines
+        path, starts, pages, text, lines = texts[name]
         parts = [essence(part) for part in re.split(r"\[?(?:\.\s?\.\s?\.|\u2026)\]?", quote)]
         at, first = 0, None
         for part in filter(None, parts):
@@ -2034,7 +2058,7 @@ def quotes(run, args):
                 break
             first = at if first is None else first
             at += len(part)
-        verdict = ("no such file" if not path else "too short" if len(re.findall(r"[\u3040-\u9fff]|\S+", quote)) < 4 else
+        verdict = ("more cells than columns: put quotation marks around a text with a comma" if any(entry.get(None) or ()) else "no such file" if not path else "too short" if len(re.findall(r"[\u3040-\u9fff]|\S+", quote)) < 4 else
                    "missing" if at < 0 or first is None else "found")
         there, claim = {**figures(quote), **figures(quote, True)}, re.sub(r"(?<![\d.,])\d+\([a-zA-Z]\)", "", entry.get("claim") or "")  # 401(k) is a name
         other = min(([number for value, number in figures(claim, way).items() if value not in there] for way in (True, False)), key=len)
@@ -2042,7 +2066,9 @@ def quotes(run, args):
             verdict = f"number not in quote: {' '.join(other)}"
         bad += verdict != "found"
         line = bisect.bisect_right(starts, first) if first is not None and at >= 0 else 0
-        rows.append({"row": number, "verdict": verdict, "file": name, "page": pages[line], "line": line or "", "quote": quote[:80]})
+        near = nearest(quote, text, starts, lines) if verdict == "missing" else None
+        rows.append({"row": number, "verdict": verdict, "file": name, "page": pages[line], "line": line or "", "quote": quote[:80],
+                     "nearest": f"{f'page {pages[near[0]]}, ' if pages[near[0]] else ''}line {near[0]}: {near[1]}" if near else ""})
     args.columns = None
     openalex.write(run, args, rows)
     if bad:
@@ -2476,7 +2502,8 @@ def initials(part):
     return 3 * len(re.findall(r"\b[A-Z]{1,2}\b", part)) >= len(re.findall(r"\w+", part))
 
 
-EDITION = r"\s*\((?:\d+(?:st|nd|rd|th)|rev|second|third|fourth|fifth|sixth)[^()]*\bed(?:s|n|ition)?\b[^()]*\)"
+NTH = r"(?:\d+(?:st|nd|rd|th)|rev|new|second|third|fourth|fifth|sixth)"
+EDITION = rf"\s*\({NTH}[^()]*\bed(?:s|n|ition)?\b[^()]*\)|,\s*{NTH}(?:ised|\.)?\s(?:[\w.]+\s)?ed(?:n|ition)?\b"
 
 
 def title_parts(entry):
@@ -2491,8 +2518,10 @@ def title_parts(entry):
     after = sentences("".join(re.split(r"\(\d{4}[a-z]?\)[.,:]?\s", raw, maxsplit=1)[1:]))  # mostly the title comes next
     title = after[:1] + list(itertools.takewhile(lambda part: not journal(part), after[1:]))
     likely = [part for part in (" ".join(title), *title[:1]) if len(key(part)) >= (8 if " " in part else 15) and not (journal(part) and len(part.split()) < 8)]
+    if not after:  # no year behind the author: the first part that is no name
+        likely = [part for part in [part for part in sentences(raw)[1:] if " " in part and not initials(part)][:1] if not journal(part)]
     longest = sorted((part for part in sentences(raw) if len(part.split()) > 3 and not ("," in part and initials(part))), key=len, reverse=True)
-    return list(dict.fromkeys(likely + [part for part in longest if not journal(part)]))[:2] or longest[:1]
+    return list(dict.fromkeys(likely + [part for part in longest if not journal(part)]))[:2 if after else 3] or longest[:1]
 
 
 def fits(entry, record):
@@ -2521,7 +2550,7 @@ def in_journal(entry):
 
 def book(run, entry):
     """The record of a book with this title and author in Open Library, which knows the years of its editions; the nearest when it has several."""
-    author = surname(given_first(re.split(r"\s+and\s+", entry["author"])[0])) if entry.get("author") else (re.match(r"[^\W\d_][^,(.&]+(?=,)", entry.get("raw") or "") or [""])[0]
+    author = surname(given_first(re.split(r"\s+and\s+", entry["author"])[0])) if entry.get("author") else (re.match(r"[^\W\d_][^,(.&]+?(?=,|\s[A-Z]{1,3}[.,])", entry.get("raw") or "") or [""])[0]
     cited, found = re.search(r"\b(?:1[5-9]|20)\d\d\b", entry.get("year") or entry.get("date") or entry.get("raw") or ""), []
     for part in title_parts(entry) if author else ():
         main, _, more = map(str.strip, part.partition(":"))
@@ -2549,8 +2578,12 @@ def find_reference(run, entry, lookup):
             other = book(run, entry)
         except Fail as failure:
             problem = problem or failure
+            if found:
+                run.warn(f"Open Library did not answer, so a review can stand for the book: {(entry.get('raw') or entry.get('title'))[:80]}")
         left = compare(entry, facts(other)) if other else wrong
         if other and (not left or not problem and (not found or len(left) < len(wrong))):
+            if not facts(other)["years"]:
+                run.warn(f"year not checked, Open Library has none: {other['title']}")
             return other
     if problem and not found:
         raise problem
@@ -3134,16 +3167,21 @@ def needs(record):
 
 
 def given_names(names):
-    """[(family name, [given names or initials])]"""
+    """[(family name, [given names or initials], is there an accent?)]"""
     for name in re.split(r"\s+and\s+", joined_names(names).strip()):
         *given, family = given_first(name).split() or [""]
         parts = [list(part) if part.isupper() and len(part) < 4 else [part] for part in re.split(r"[\s.-]+", " ".join(given))]  # AB is A. B.
-        yield key(family), [key(part) for group in parts for part in group if key(part)]
+        yield key(family), [key(part) for group in parts for part in group if key(part)], bool(re.search(r"[^\W\d_a-zA-Z]|\\", name))
 
 
 def fuller(one, two):
-    """Has every person in the first list a given name at least as long?"""
-    return all(len("".join(here)) >= len("".join(there)) for (_, here), (_, there) in zip(given_names(one), given_names(two)))
+    """Has every person in the first list each given name of the second, at least as long, and the accents?"""
+    return all(len(here) >= len(there) and all(len(a) >= len(b) for a, b in zip(here, there)) and accent >= other
+               for (_, here, accent), (_, there, other) in zip(given_names(one), given_names(two)))
+
+
+def capitals(names):
+    return names.replace(" and ", " ").isupper()
 
 
 def same_people(one, two):
@@ -3151,7 +3189,7 @@ def same_people(one, two):
     here, there = list(given_names(one)), list(given_names(two))
     return len(here) == len(there) and (fuller(one, two) or fuller(two, one)) and all(
         a == b and bool(x) == bool(y) and all(m == n or 1 in (len(m), len(n)) and m[0] == n[0] for m, n in zip(x, y))
-        for (a, x), (b, y) in zip(here, there))
+        for (a, x, _), (b, y, _) in zip(here, there))
 
 
 def differences(record, other):
@@ -3249,7 +3287,8 @@ def merge_repeated(records, dedupe):
                 raw = f"{{{value}}}"  # a name from @string can be defined further down
             if name not in has:
                 other.fields.append([name, raw, value])
-            elif entry[name] and not other.plain[name] or name in ("author", "editor") and not fuller(has[name][2], value):  # initials give way to names
+            elif entry[name] and not other.plain[name] or name in ("author", "editor") and (
+                    not fuller(has[name][2], value) or fuller(value, has[name][2]) and capitals(has[name][2]) and not capitals(value)):  # initials give way to names
                 has[name][1:] = raw, value
         tell(f"{record.key}: removed, same {what} as {other.key}")
     return gone, bad
