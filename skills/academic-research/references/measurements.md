@@ -46,6 +46,18 @@ After OpenAIRE, OpenAlex adds the most in both samples. The default order of Ope
 
 **Read deep, then rank.** For ten reviews of the third sample, 100 rows of OpenAIRE held 111 references and 1,000 rows 319, in about 10 seconds a query. The first 100 rows of Semantic Scholar hold 270 of these references, and 1,000 rows hold 668. Both take one request. `papers rank` makes the long list readable: with marks after every 50 papers, 300 of 1,000 rows held 85% of the references in the list, against 72% in order of citations. A stop after 150 papers in a row without an include kept 98% of them and read two thirds of the list. A stop after 100 kept 94% and read half. The marks in this test were always right; yours are not.
 
+**Search by meaning as well.** The 40 reviews of the second and third sample, 7,567 references. To the four default sources with 100 rows each came the 50 rows of OpenAlex closest to one question in plain words. Rows that are references of the review:
+
+| Order | First 20 rows of each review | First 50 | First 100 | All |
+|---|---|---|---|---|
+| Words, merged by rank (`papers search`) | 218 | 414 | 639 | 985 |
+| Meaning only | 143 | 166 | | 166 |
+| Words and `--own meaning=`, merged by rank | 225 | 428 | 652 | 1,045 |
+| Two files, joined by `papers rank` | 199 | 372 | 549 | 1,045 |
+| Words and meaning, with match to the question and citations | 235 | 430 | 669 | 1,045 |
+
+Meaning finds 6% more. So it is one source among the others, not a file of its own. In the first 20 rows all differences are within chance (95% intervals: one source -6 to 20, two files -48 to 10, match and citations -3 to 38), except that meaning alone is worse. So the script keeps its order. Citations favour the last line, because the lists of reviews favour cited papers.
+
 Of 90 references of these reviews, OpenAlex has the abstract of 59, and OpenAlex or Europe PMC of 84. `papers search` asks both. An open full text could be read for 38 of the 90, although OpenAlex marks 56 as open: publishers refuse programs. In a second sample, 100 references from economics papers, 38 could be read; 8 of these texts came from CORE and need its key.
 
 **Follow citations without OpenAlex.** `papers similar` finds the papers that stand in the same reference lists as the seeds. In 13 of these reviews, with 5 references as seeds, 200 rows held 247 of the 706 hidden references. The 200 works that cite the most seeds held 40. Many publishers withhold their lists from Semantic Scholar, so the script takes the missing ones from Crossref; without them it was 202.
@@ -84,6 +96,7 @@ So the agent reads full abstracts. The labels come from reading full texts, so m
 
 ## Reading
 
+- Numbers in `papers quotes`: two papers write `8,5%` and `191 000`. Of 782 numbers in them, written in the English way in a claim, 685 passed before and all 782 now. Of 21,537 numbers with one wrong digit, 457 passed before and 465 now: the same sentence holds the other number too.
 - In 19 papers with both, the parts on methods and results held 38% of the words (median).
 - Three or more sections were listed for 45 of 53 texts from PDF files or CORE, and for 17 of 22 that were not used to write the rules.
 - NEP: of 24 papers from five reports, 8 were in neither EconBiz nor Crossref. Of 12 papers, `papers read` read 11.

@@ -63,6 +63,8 @@ Ask in your own words. The agent loads the skill when a request is about scholar
 - "What is known about the effect of default options on organ donation? Give me the main reviews."
 - "Do a literature review on trust games across cultures. Here is my Scopus export."
 - "Check the bibliography in `paper.bib`. Is anything retracted or wrong?"
+- "Do the papers I cite in `draft.md` really say what my sentences claim?"
+- "What speaks for and against the claim that paying donors reduces blood donation?"
 - "Tidy `paper.bib`: remove the repeated entries and sort it by author."
 - "Which references will reviewers expect in my paper on the minimum wage? My draft is `paper.bib`."
 - "Which papers that cite this DOI came out since 2024?"
@@ -75,6 +77,7 @@ The two scripts also work without an agent. Run these commands in `skills/academ
 
 ```bash
 python3 scripts/papers.py search '("trust game" OR reciprocity) AND culture' --since 2010 --out found.csv --log search-log.md
+python3 scripts/papers.py search '(payment OR reward) AND "blood donation"' --own meaning="does paying donors reduce blood donation?"
 python3 scripts/papers.py read arXiv:1706.03762 --folder papers
 python3 scripts/papers.py check references.bib
 python3 scripts/papers.py tidy references.bib --dedupe --sort author --out tidied.bib
@@ -86,7 +89,7 @@ python3 scripts/openalex.py list authors --search "Jennifer Doudna" --limit 5
 
 | Task | Command | What you get |
 |---|---|---|
-| Search | `papers search` | One query, sent to several indexes in the language of each. The rows are merged without duplicates, and a log keeps every query as sent, with date and hits |
+| Search | `papers search` | One query, sent to several indexes in the language of each, and on request a search by meaning. The rows are merged without duplicates, and a log keeps every query as sent, with date and hits |
 | Add your own exports | `papers search --add` | Records from Scopus, PsycINFO, Zotero and others (RIS, BibTeX), merged with the rest |
 | Screen | `papers rank` | The next papers to judge, best first. The order improves with each paper you include or exclude |
 | Find more like these | `oa snowball`, `papers similar` | Papers that are cited together with papers you know |
@@ -95,7 +98,8 @@ python3 scripts/openalex.py list authors --search "Jennifer Doudna" --limit 5
 | Connect | `papers path`, `papers map` | How two papers are linked, or a picture of many as one web page. The map also names works that several of your papers cite and you do not have, retracted works they cite, and papers that share authors |
 | Read | `papers read` | The open full text as plain text, with the line number of each section |
 | Check references | `papers check` | Wrong, missing, repeated and retracted references, and also known replications, published versions of working papers, and public data. It reads BibTeX, RIS and CSV files, for example from Zotero, and plain lists with one reference in each line |
-| Check claims | `papers quotes` | Whether each quote, and each number in its claim, is in the paper, and on which PDF page |
+| Check claims | `papers quotes` | Whether each quote, and each number in its claim, is in the paper, and on which PDF page. With it the agent compares a whole draft with the papers it cites, sentence by sentence |
+| Weigh a claim | the agent, with the commands above | The studies for and against one claim, with their methods and sizes, and the likely reason why they differ |
 | Cite | `papers cite` | BibTeX, RIS, CSL-JSON, or a style such as APA |
 | Tidy a BibTeX file | `papers tidy` | Corrected page ranges, DOIs and lists of names. On request it removes repeated entries, sorts, and gives uniform keys such as `piwowar2018state`. The rest of the file stays as it is, and missing fields are named |
 | Count | `oa list`, `oa oql` | Publications, citations and open access by author, institution, field or year |
@@ -149,7 +153,7 @@ For a quick question the agent takes a short route with one search, reading and 
 ```mermaid
 flowchart TD
     U[Your request] --> S["SKILL.md<br/>route and review steps"]
-    S -.->|when needed| R["references/<br/>choice of sources, OpenAlex queries"]
+    S -.->|when needed| R["references/<br/>choice of sources, OpenAlex queries, claims"]
     S --> P["papers.py<br/>search, screen, read, check, cite, tidy"]
     S --> O["openalex.py<br/>counts, lists, snowballing"]
     P --> O
@@ -160,7 +164,7 @@ flowchart TD
     O --> F
 ```
 
-`SKILL.md` holds the instructions, in under 9,500 bytes so that they cost the agent little context. It points to two reference files that the agent opens only when a step needs them. The work itself is done by two scripts that use the Python standard library alone. Results go to files or stdout, and counts and warnings to stderr, so the agent sees what is missing without reading every row.
+`SKILL.md` holds the instructions, in under 9,500 bytes so that they cost the agent little context. It points to reference files that the agent opens only when a step needs them. The work itself is done by two scripts that use the Python standard library alone. Results go to files or stdout, and counts and warnings to stderr, so the agent sees what is missing without reading every row.
 
 **Searching.** `translate()` rewrites your query for each source, and the sources are asked at the same time. `merge()` joins the records of one paper, and `details()` fills in missing abstracts and citation counts.
 
@@ -196,6 +200,7 @@ The parts were tested against published reviews and labelled data. The main resu
 - **Screening order.** On 18 labelled reviews from the SYNERGY data (De Bruin et al., 2023), the first 10% of the ranked papers held 69% of the relevant ones. With words alone it was 63%.
 - **Open full text.** Programs could read an open copy of 38 of 90 papers from nine reviews, and of 38 of 100 papers from economics.
 - **One query is not enough.** In nine reviews on health and psychology, the first 100 rows of OpenAlex and of PubMed together held 24% of the papers that the reviews cite. This is why the skill uses several queries and follows citations.
+- **Search by meaning.** In 40 reviews it added 6% to the references found. In the first 20 rows the gain was within chance.
 - **Tidying.** In 118 different `.bib` files, 73 repeated entries were removed and no value was lost. A second run changed nothing.
 - **Speed.** For ten papers, checking takes about 5 seconds, and reading or citing as BibTeX about 4. Checking 200 references with a DOI takes about 15 seconds. Without a DOI, 40 take about 20, and longer when OpenAlex does not have them, because Crossref answers one search at a time. A style such as APA takes longer, because doi.org writes each entry separately.
 
@@ -225,7 +230,7 @@ The scripts send your queries, and the identifiers, titles and reference lines y
 
 - It reads open copies only, and publishers often refuse programs even for open papers.
 - No search finds everything. Many books are missing from all of these indexes.
-- `ok` means that a paper exists as cited. Whether it supports your sentence is for you to judge, with the quote in front of you.
+- `ok` means that a paper exists as cited. Whether it supports your sentence is a second question. The agent can compare the two and show you the quote, but the judgement stays yours.
 - An empty column for retractions, replications or data means "none found", which is weaker than "none".
 - An AI makes mistakes when it judges papers. Check what matters.
 - It was tested on Linux only.
@@ -246,7 +251,7 @@ plugin.json            manifest for Codex, Antigravity and Qwen Code (Agent Plug
 .claude-plugin/        manifest for Claude Code, and the marketplace that Codex and Qwen Code also read
 skills/academic-research/
   SKILL.md             what the agent reads first
-  references/          sources, OpenAlex, measurements
+  references/          sources, OpenAlex, claims, measurements
   scripts/             papers.py and openalex.py
   test/
 ```

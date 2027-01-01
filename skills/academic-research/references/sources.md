@@ -34,6 +34,8 @@ papers search --sources europepmc --own 'europepmc=SRC:PPR AND TITLE_ABS:"trust 
 papers search --sources arxiv --own 'arxiv=cat:stat.ME AND abs:"publication bias"'
 # Subject term of the EconBiz thesaurus
 papers search --sources econbiz --own 'econbiz=subject:"Experimental economics" AND culture'
+# By words, and by meaning too
+papers search '(payment OR reward) AND "blood donation"' --own meaning="does paying donors reduce blood donation?"
 ```
 
 - The translation looks in title and abstract. In OpenAlex it looks in keywords too, and in arXiv in all fields.
@@ -43,6 +45,7 @@ papers search --sources econbiz --own 'econbiz=subject:"Experimental economics" 
 - OpenAlex finds word forms by itself (`trust` finds `trusting`). PubMed, Europe PMC and ERIC do not: write the forms with OR.
 - Crossref has no AND, OR and NOT. It ranks by the words of the query, so the hits it reports are in the millions and only the first rows count. A part after NOT is left out.
 - OpenAIRE, Europe PMC, INSPIRE and Semantic Scholar rows come in order of citations, so new papers come late. Use `--since` for them.
+- `meaning` takes a sentence and gives the 50 closest works of OpenAlex, also those that use other words. It costs $0.001.
 - Semantic Scholar has its own signs (`+`, `|`, `-`); the script writes them. In CORE do not write a phrase after a field name: `title:"trust game"` also finds each single word.
 
 ## Around known papers: `network`, `path`, `map`
@@ -63,7 +66,7 @@ Take 3 to 20 seeds from one topic: seeds from two topics give a network of both.
 
 `papers map` takes the reference lists of all papers from OpenAlex, or from Semantic Scholar and Crossref when OpenAlex refuses. It names the 20 works that most of them cite and that are not among them: about one in six fits, so judge them. Papers without any line are off the topic, new, or without a reference list; the script tells these apart.
 
-Two more notes concern trust. `retracted, but cited by` names withdrawn works that your papers cite, as in one review out of four. A paper can cite one to criticise it, so read the place. `joined by shared authors` names groups of 3 or more papers in which each shares an author with another. Such papers can use the same data and the same assumptions: count them as one voice when you count votes, and say so. Links alone do not show whether a citation agrees, or whether a claim is true.
+Two more notes concern trust. `retracted, but cited by` names withdrawn works that your papers cite, as in one review out of four. A paper can cite one to criticise it, so read the place. `joined by shared authors` names groups of 3 or more papers in which each shares an author with another. Such papers can use the same data and the same assumptions: count them as one voice when you count studies, and say so. Links alone do not show whether a citation agrees, or whether a claim is true.
 
 ## Economics: the services of RePEc
 
@@ -91,7 +94,7 @@ Not used: the search of MPRA and of EconPapers (`robots.txt` closes both to prog
 - It reads BibTeX, RIS, PubMed exports, CSV files of this skill, Zotero or Scopus, and plain text with one reference in each line, in UTF-8 or the older Windows encoding. For a PDF or Word file, copy the list into a text file first.
 - It compares title, year, first author, volume and first page with the registry. `differs` gives the volume and pages that the registry has. In a plain line it compares no volume, and the first page only when the line gives a range (`67-81`). It does not compare the other authors, the name of the journal (too many short forms) or the last page.
 - `same paper as` in `notices` names entries that lead to one DOI, or to a working paper and its article. Two chapters that carry the DOI of their book are named too.
-- `ok` says that the paper exists as cited. It does not say that the paper supports your statement: that is what `papers quotes` and step 9 are for.
+- `ok` says that the paper exists as cited. It does not say that the paper supports your statement: see [claims.md](claims.md).
 - DOIs from before about 2002 can hold angle brackets, such as `10.1002/(SICI)1096-987X(199803)19:4<377::AID-JCC1>3.0.CO;2-P`. All commands read them.
 - An R package is found by its CRAN address. For programs and data sets a year after the first release is right, because a citation names the version. Packages that CRAN has archived have no DOI and come out as `not found`.
 - 30 DOIs take about 4 seconds, 200 about 15, 10 arXiv papers 7 to 9, and 40 references without a DOI about 20. A reference that OpenAlex does not have takes 1.5 seconds more, because Crossref answers one search at a time. When a command is stopped, run it again: it goes on from the saved answers.

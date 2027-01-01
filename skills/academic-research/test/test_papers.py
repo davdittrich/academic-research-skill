@@ -143,6 +143,8 @@ class Sources(BaseHTTPRequestHandler):
             rows = [paper for paper in self.server.network if names & {paper["id"][21:].lower(), paper["doi"][16:], paper["ids"].get("pmid", "")[32:]}] if kind in ("openalex", "doi", "pmid") else self.server.pulled
             return self.reply({"meta": {"count": len(rows)}, "results": rows})
         rows = self.server.results if "search.title_abstract_keywords" in params else []
+        if "search.semantic" in params:
+            rows = [work(3, "Paid donors stay away", "10.1000/c")]
         if "filter" in params and "|" not in params["filter"] and params["filter"] == "doi:10.1000/b":
             rows = [work(2, "Another paper about money", "10.1000/b")]
         self.reply({"meta": {"count": len(rows)}, "results": rows})
@@ -611,6 +613,11 @@ class PapersTest(unittest.TestCase):
         self.assertEqual(self.ranked(found, "--marks", marks)[:2], "cg")  # the words alone: c, f, e, d, g
         self.assertIn("cited works known for 3 of 7 papers", self.err)
 
+    def test_rank_reads_an_abstract_of_any_length(self):
+        found = self.folder / "long.csv"
+        found.write_text(f"id,title,abstract\n10.1000/a,Trust,{'word ' * 40_000}\n")
+        self.assertEqual([row["id"] for row in self.rows("rank", found)], ["10.1000/a"])
+
     def test_rank_goes_on_without_openalex(self):
         found, marks = self.screening()
         marks.write_text("id,mark\n10.1000/a,include\n10.1000/b,exclude\n")
@@ -873,6 +880,16 @@ class PapersTest(unittest.TestCase):
         self.rows("search", "--sources", "nep", "--own", "nep=exp,typo", code=1)
         self.assertIn("nep: no report typo", self.err)
 
+    def test_search_by_meaning_is_one_more_source(self):
+        rows = self.rows("search", "donors", "--sources", "openalex", "--own", "meaning=does payment, or praise, keep donors away?",
+                         "--since", "2010", "--columns", "title,found_in")
+        self.assertEqual(rows, [{"title": TITLE, "found_in": "openalex"}, {"title": "Paid donors stay away", "found_in": "meaning"}])
+        sent, = [params for params in self.asked("openalex") if "search.semantic" in params]
+        self.assertEqual((sent["search.semantic"], sent["filter"]),
+                         ("does payment, or praise, keep donors away?", "type:!peer-review,publication_year:2010-"))
+        self.rows("search", "trust", "--sources", "meaning,eric")
+        self.assertIn("NOT SEARCHED meaning: it needs a sentence", self.err)
+
     def test_semantic_scholar_links_come_in_one_request_also_without_a_key(self):
         with mock.patch.object(papers, "pdf_lines", lambda file: ["text"]):
             rows = self.rows("read", "10.1000/r", "10.1000/s", "10.1000/t", "--folder", self.folder)
@@ -950,13 +967,26 @@ class PapersTest(unittest.TestCase):
                  ("a fall of 0.3 in 2019", "a change of \u22120.3 in the year"): "number not in quote: 0.3 2019",
                  ("p < 0.05 for COVID-19", "it was significant (p < .05) again"): "found",
                  ("2 to 5 points", "a range of 2\u20135 points overall"): "found", ("no digits", "we asked 128 people in all"): "found",
-                 ("p = 1e-5", "the value of p was 1e-9"): "number not in quote: 1e-5", ("1.2E3 stars", "we saw 1,200 stars there"): "found"}
+                 ("p = 1e-5", "the value of p was 1e-9"): "number not in quote: 1e-5", ("1.2E3 stars", "we saw 1,200 stars there"): "found",
+                 ("no number", "PLoS Med 2005; 2(8): e124 is it"): "found",
+                 ("8.5% of 191,000", "in 2009, 8,5% of 191\u202f000 articles"): "found",
+                 ("8,5 % von 191 000", "it was 8.5% of 191,000 articles"): "found",
+                 ("1234567.8 and p < 0.012", "a sum of 1 234 567,8 (p < ,012)"): "found",
+                 ("-0.3 to 1,200", "from \u22120,3 to 1\u2019200 at most"): "found",
+                 ("85% or 8.6%", "a share of 8,5% of them"): "number not in quote: 85 8.6",
+                 ("8,6 %", "a share of 8.5% of them"): "number not in quote: 8.6",
+                 ("19,100 or 191.5", "we counted 191 000 articles there"): "number not in quote: 19,100 191.5",
+                 ("12.345 or 1234", "we saw 12,345 and 1.234 there"): "number not in quote: 12.345 1234",
+                 ("8, 5 and 3 but not 8.5 or 5.3", "see the items 8,5,3 of it"): "number not in quote: 8.5 5.3",
+                 ("3 and 500 in 2019", "table 3 500 people in 2019 300"): "found",
+                 ("table 3 500 people", "we see 500 in table 3 there"): "found",
+                 ("201,930 or 2,019,300", "we asked in 2019 300 people"): "number not in quote: 201,930 2,019,300"}
         (self.folder / "a.txt").write_text("\n".join(quote for _, quote in cases))
         table = self.folder / "evidence.csv"
         with table.open("w", newline="") as stream:
             csv.writer(stream).writerows([("file", "claim", "quote"), *(("a.txt", *case) for case in cases)])
         self.assertEqual([row["verdict"] for row in self.rows("quotes", table, code=1)], list(cases.values()))
-        self.assertIn("3 of 8 quotes", self.err)
+        self.assertIn("9 of 21 quotes", self.err)
 
     # check
 
@@ -1840,8 +1870,8 @@ class LiveTest(unittest.TestCase):
     def test_every_source_answers(self):
         with tempfile.TemporaryDirectory() as folder:
             for argv in ([["search", '"social skills" AND school', "--limit", "2", "--sources", name] for name in papers.SOURCES
-                          if name not in ("openalex", "nep") and (name not in papers.KEYS or papers.secret(name))]
-                         + [["search", "--sources", "nep", "--own", "nep=exp"]]
+                          if name not in ("openalex", "nep", "meaning") and (name not in papers.KEYS or papers.secret(name))]
+                         + [["search", "--sources", own.partition("=")[0], "--own", own, "--limit", "2"] for own in ("nep=exp", "meaning=does paying donors reduce blood donation?")]
                          + [["read", "PMC5815332", "arXiv:1706.03762", "10.1101/339747", "--folder", folder],
                             ["network", "10.7717/peerj.4375", "10.1371/journal.pone.0011273", "--show", "citing", "--since", "2024", "--limit", "5"],
                             ["path", "10.7717/peerj.4375", "10.1371/journal.pone.0011273"],

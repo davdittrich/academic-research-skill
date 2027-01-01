@@ -690,6 +690,15 @@ def from_nep(run, query, own, since, until, limit):
     return ", ".join(issues), len(rows), rows[:limit]
 
 
+def from_meaning(run, query, own, since, until, limit):
+    """The works in OpenAlex that are closest in meaning to the sentence in `own`, 50 at most."""
+    if not own:
+        raise Fail('it needs a sentence, for example --own meaning="does paying donors reduce blood donation?"')
+    years = f",publication_year:{since or ''}-{until or ''}" if since or until else ""
+    rows = [openalex_row(work) for work in openalex.near(run, own, openalex.WORK_FIELDS + ",ids,abstract_inverted_index", years)]
+    return own, len(rows), rows[:limit]
+
+
 CROSSREF_FIELDS = "DOI,title,subtitle,author,issued,container-title,type,is-referenced-by-count,abstract"
 
 
@@ -750,7 +759,7 @@ def from_inspire(run, query, own, since, until, limit):
 
 SOURCES = {"openalex": from_openalex, "pubmed": from_pubmed, "europepmc": from_europepmc, "arxiv": from_arxiv,
            "econbiz": from_econbiz, "eric": from_eric, "s2": from_s2, "openaire": from_openaire, "core": from_core,
-           "crossref": from_crossref, "inspire": from_inspire, "nep": from_nep}
+           "crossref": from_crossref, "inspire": from_inspire, "nep": from_nep, "meaning": from_meaning}
 
 
 def merge(lists):
@@ -883,6 +892,7 @@ def table(file, *columns):
 
 def cells(text, *columns):
     """The rows of a CSV text that has these columns, else None."""
+    csv.field_size_limit(2**31 - 1)  # some abstracts are longer than the 131,072 characters allowed by default
     for sign in ",;\t":  # Excel writes a semicolon in many countries
         rows = csv.DictReader(io.StringIO(text, newline=""), delimiter=sign)
         if {*columns} <= {*(rows.fieldnames or ())}:
@@ -1899,11 +1909,14 @@ def essence(text):
     return re.sub(r"[^\w.,<>=%-]|_", "", text)
 
 
-def figures(text):
+def figures(text, continental=False):
     """The numbers written in digits. A name such as COVID-19 or CO2 holds none, and 2-5 is a range."""
     text = re.sub(r"[\u2010-\u2015\u2212]", "-", unicodedata.normalize("NFKC", text))
+    if continental:  # 191 000 is 191000 and 8,5 is 8.5, but 12,345 stays English and 8,5,3 a list
+        text = re.sub(r"(?<![\w.,])[1-9]\d{0,2}(?:[ '\u2019]\d{3})+(?!\d)", lambda match: re.sub(r"\D", "", match[0]), text)
+        text = re.sub(r"(?<![\w.,])(0?|\d+(?!,\d{3}(?!\d))),(?=\d+(?![.,]?\d))", r"\1.", text)
     found = re.findall(r"(?<![^\W\d_])(?<![^\W\d_]-)(?<![\d.])((?:(?<!\d)-)?(?:\d{1,3}(?:,\d{3})+|\d+)?(?:\.\d+)?(?:[eE][+-]?\d+)?)(?!\d)", text)
-    return {float(number.replace(",", "")): number for number in found if re.search(r"\d", number)}
+    return {float(number.replace(",", "")): number for number in found if re.match(r"-?\.?\d", number)}
 
 
 def quotes(run, args):
@@ -1936,8 +1949,9 @@ def quotes(run, args):
             at += len(part)
         verdict = ("no such file" if not path else "too short" if len(quote.split()) < 4 else
                    "missing" if at < 0 or first is None else "found")
-        there = figures(quote)
-        if verdict == "found" and (other := [number for value, number in figures(entry.get("claim") or "").items() if value not in there]):
+        there, claim = {**figures(quote), **figures(quote, True)}, entry.get("claim") or ""
+        other = min(([number for value, number in figures(claim, way).items() if value not in there] for way in (True, False)), key=len)
+        if verdict == "found" and other:
             verdict = f"number not in quote: {' '.join(other)}"
         bad += verdict != "found"
         line = bisect.bisect_right(starts, first) if first is not None and at >= 0 else 0
@@ -3143,7 +3157,7 @@ def arguments(argv):
     one.add_argument("query", nargs="?", help='words, "phrases", AND OR NOT, brackets; looks in title and abstract')
     one.add_argument("--sources", default="openalex,openaire,s2,pubmed", help=f"from {', '.join(SOURCES)}")
     one.add_argument("--own", action="append", default=[], metavar="SOURCE=QUERY",
-                     help="a query in the source's own language, for example with MeSH terms")
+                     help="a query in the source's own language, for example with MeSH terms; meaning=SENTENCE adds a search by meaning")
     one.add_argument("--since", type=int, metavar="YEAR")
     one.add_argument("--until", type=int, metavar="YEAR")
     one.add_argument("--limit", type=openalex.positive, default=100, help="rows read from each source, 100 if left out")

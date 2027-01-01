@@ -1,6 +1,6 @@
 {
   "name": "academic-research",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Find, read, check and cite scholarly papers with open sources, and carry out a literature review step by step. Searches OpenAlex, Semantic Scholar, OpenAIRE, PubMed, Crossref, arXiv, RePEc and more; screens, follows citations, reads open full texts and checks bibliographies.",
   "author": {
     "name": "Dennis Alexis Valin Dittrich",
