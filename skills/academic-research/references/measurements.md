@@ -1,6 +1,6 @@
 # What was measured
 
-Evidence for the choices in this skill, for people who want to check or change them. Tests ran from 2026-12-27 to 2026-12-29.
+Evidence for the choices in this skill, for people who want to check or change them. Tests ran from 2026-12-27 to 2027-01-01.
 
 ## What the sources find
 
@@ -88,6 +88,23 @@ So the agent reads full abstracts. The labels come from reading full texts, so m
 - Three or more sections were listed for 45 of 53 texts from PDF files or CORE, and for 17 of 22 that were not used to write the rules.
 - NEP: of 24 papers from five reports, 8 were in neither EconBiz nor Crossref. Of 12 papers, `papers read` read 11.
 
+## What reviewers expect
+
+60 articles of 2023 to 2025 from 16 leading journals in economics, social science and machine learning. The published list of each article stands for what its authors knew that reviewers expect. The article itself, and papers later than its year, were left out. Share of the first 20 named works that the article cites, or share of its list found in 20 rows:
+
+| Order | Author knows | Named works that fit | Share of the list |
+|---|---|---|---|
+| Citations in all literature | 5 references | | 0.5% |
+| Impact of the journal, works cited twice here | 5 references | | 1.5% |
+| Count over the 50 papers closest to the title | the topic only | 27% | |
+| Score of shared references | 5 references | 33% | 11.6% |
+| The same, more weight for papers in journals with high impact | 5 references | 34% | 11.8% |
+
+- Without papers that share more than half of the list, which can be other versions of the article, 33% becomes 30%. The 27% for the topic alone does not change.
+- Impact is the mean of citations in two years from OpenAlex. Its gain as a weight is within chance, so the script leaves it out.
+- Full drafts: with 10 references hidden in 24 articles, one sample of citing papers for each reference found 22% of them in 20 rows, one sample for 50 references together 14%. In this test, papers that share more than 30% of the draft were left out of the first number.
+- Letters of reviewers: 166 works that reviewers named by DOI in the first decision letter of 60 PLOS articles. The score had 3.6% in 20 rows and 6.0% in 50, citations in all literature 0%.
+
 ## `papers check`
 
 Measured on 25 real references of published reviews and on forgeries made from them.
@@ -100,11 +117,27 @@ Measured on 25 real references of published reviews and on forgeries made from t
 | First author of another paper, without a DOI | 25 of 25 `differs` |
 | Second half of the title invented, without a DOI | 21 of 25 `not found`, 2 `differs`, the same two lines `ok` |
 
+Volume and first page, on references that publishers deposited for 40 reviews, against Crossref. A forged one has the volume or page of another paper.
+
+| Compared | References | Wrong alarms | Forged ones named |
+|---|---|---|---|
+| Volume, in fields | 197 | 0 | 197 |
+| First page, in fields | 233 | 1 | 218 |
+| First page, in a plain line | 239, 115 with a page range that the script sees | 1 | 110 of 115 |
+
+Both alarms are mistakes in the published lists. Names of journals are not compared: 1 of 44 was a short form. The volume in a plain line gave 5 wrong alarms in 80.
+
 - Article of a working paper: found for 8 of 15 NBER papers, 2 of 15 SSRN papers, 1 of 15 other reports, 4 of 25 arXiv papers without a link, with Crossref. All 15 were right.
 - Working paper of an article, or article of a working paper, for 40 papers of economics: OpenAlex found 21 in 2 seconds, Crossref 17 in 250.
 - 25 real references without a DOI: OpenAlex had 19 under the title, 16 of them without a difference, in 1.5 seconds. Crossref takes 5 to 10 seconds for each.
+- 40 references without a DOI, mostly in the style `Author (year). Title.`: 32 seconds and $0.0110 before, 18 to 23 seconds and $0.0091 now. The script searches the title and not the name of the journal, leaves out phrases that are in too many titles, and gets the registry records of the papers it found in one request. 39 verdicts stayed the same; one `not found` became `differs`.
+- 10 arXiv papers: 100 seconds before, 7 to 9 now, with the same rows. One request to arXiv answers for all, and the records come from DataCite itself instead of through doi.org.
+- Data sets for 200 DOIs: one question to OpenAIRE holds five titles, so 49 requests replace 192. Run one after the other, the whole check took 22 seconds before and 14 now; the service itself can be three times slower at other hours. For 40 articles of the American Economic Review the answers are the same, 23 with data.
+- 24 retracted papers, a random sample of OpenAlex, and one famous case, as references without a DOI: 23 of 25 are named as retracted, 19 before the script knew marks such as `RETRACTED ARTICLE:` in titles.
+- 777 random Crossref records (articles, proceedings, chapters, books, preprints), each compared with its own BibTeX entry from `papers cite` and with two plain lines: no wrong alarm, except for the two lines of one correction notice whose title holds the DOI of the corrected paper. The script takes the first DOI of a line. Of 1,548 lines with the first author of another record, 1 passed; 38 passed when a short name such as Li could stand inside another word.
 - Replications: 14 of the references of 40 reviews had an entry, in 10 of the reviews.
 - Data: a title search found one for 28 of 40 articles in AER, ReStud, AJPS, APSR and REStat.
+- `papers check` and `search --add` read 10,684 entries in 137 BibTeX files. The reader lost no entry. In 42 files it now reads values that it cut or left as a short name before: text joined with `#`, and names that `@string` defines.
 
 ## Seconds for ten papers of a review
 

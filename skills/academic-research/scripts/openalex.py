@@ -14,6 +14,7 @@ environment, else from ~/.config/environment.d/openalex.conf.
 import argparse
 import collections
 import csv
+import datetime
 import difflib
 import gzip
 import hashlib
@@ -67,6 +68,7 @@ class Run:
     def __init__(self, fresh=False):
         self.fresh, self.reused = fresh, 0
         self.costs, self.left, self.total, self.oql, self.rows, self.grouped = [], None, None, None, 0, False
+        self.titles = {}  # answers that papers.py asked for ahead
         self.warnings = {}  # a dict keeps the order and drops repeats
 
     def warn(self, text):
@@ -419,9 +421,13 @@ def locate(raw):
     raise Fail(f"unknown identifier: {raw}")
 
 
+def given_ids(args):
+    """The identifiers of the command or of stdin, each once."""
+    return list(dict.fromkeys(sys.stdin.read().split() if args.ids == ["-"] else args.ids))
+
+
 def read_ids(args):
-    ids = sys.stdin.read().split() if args.ids == ["-"] else args.ids
-    wanted = {i: locate(i) for i in ids}
+    wanted = {i: locate(i) for i in given_ids(args)}
     entities = {entity for entity, _ in wanted.values()}
     if len(entities) != 1:
         raise Fail(f"give IDs of one entity type per call, got: {', '.join(sorted(entities)) or 'none'}")
@@ -549,10 +555,63 @@ def fused(*rankings):
     return sorted(joined, key=joined.get, reverse=True)
 
 
-def snowball(run, args):
+PAPERS = "type:!peer-review"  # a review report repeats the reference list of its paper
+
+
+def near(run, about, select="id", years=""):
+    """The 50 works closest in meaning to a sentence."""
+    return call(run, "/works", {"search.semantic": about, "filter": PAPERS + years, "per_page": 50, "select": select})["results"]
+
+
+def citing(run, seed, years=""):
+    """Works that cite the seed, a sample when there are many, with the works they cite."""
+    return call(run, "/works", {"filter": f"cites:{seed},{PAPERS}{years}", "sample": CITERS, "seed": 1, "per_page": CITERS,
+                                "select": "id,referenced_works"})["results"]
+
+
+def given_works(run, args, select):
+    """The records of the works in the command, with a warning that names those OpenAlex lacks."""
     entity, wanted = read_ids(args)
     if entity != "works":
-        raise Fail(f"snowball starts from works, got: {entity}")
+        raise Fail(f"{args.command} takes works, got: {entity}")
+    found = list(resolve(run, entity, wanted, select))
+    if missing := [given for given, record in found if not record]:
+        run.warn(f"not in OpenAlex: {' '.join(missing)}")
+    return [record for _, record in found if record]
+
+
+def expected(run, args):
+    """What recent papers on a topic cite, most expected first.
+
+    Fame does not enter: in tests the order by citations in all literature or by impact of the journal found almost nothing.
+    """
+    seeds = {short(record["id"]) for record in given_works(run, args, "id")} if args.ids else set()
+    since = args.since or datetime.date.today().year - 5
+    years = f",publication_year:>{since - 1}"
+    with pool() as workers:
+        search = workers.submit(near, run, args.about, "id,referenced_works", years)
+        records = [record for part in workers.map(lambda seed: citing(run, seed, years), sorted(seeds)) for record in part]
+        records += search.result()
+    lists = {short(record["id"]): {*map(short, record.get("referenced_works") or ())} for record in records}
+    # counted apart: `cocited` also counts the own entry of a paper
+    links = collections.Counter(work for members in lists.values() for work in members - seeds)
+    scores = cocited([{work, *members} for work, members in lists.items()], seeds)
+    if seeds and not scores:
+        run.warn("no recent paper shares a reference with yours: ranked as if you gave none")
+    score = {work: value for work, (value, _) in scores.items()} or links
+    if not score:
+        raise Fail("no recent paper with a reference list is close to this topic; use other words or an earlier --since")
+    order = sorted(score, key=lambda work: (-score[work], -links[work], work))
+    run.total = len(order)
+    run.oql = f"works cited by {sum(map(bool, lists.values()))} recent papers since {since} on: {args.about}"
+    if seeds:
+        run.oql += f"; {len(seeds)} references: {' '.join(sorted(seeds)[:20])}"
+    select, shape = view(args, True)
+    write(run, args, ({**shape(record), "links": links[work], "score": round(score[work], 4)}
+                      for work, record in resolve(run, "works", {work: work for work in order[:args.limit]}, select) if record))
+
+
+def snowball(run, args):
     known = "\n".join(Path(file).read_text(encoding="utf-8-sig") for file in args.exclude)
     read = set(re.findall(r"\bW\d+\b", known))
     read_dois = {doi.lower() for doi in re.findall(r'(?m)(?:^|,)"?(10\.\d{4,9}/[^\s",]+)', known)}  # a cell that starts with a DOI
@@ -561,27 +620,13 @@ def snowball(run, args):
     def add(record):
         lists[short(record["id"])] = {short(record["id"]), *map(short, record.get("referenced_works") or ())}
 
-    missing = []
-    for given, record in resolve(run, entity, wanted, TEXT_FIELDS + ",referenced_works,related_works"):
-        if record is None:
-            missing.append(given)
-        else:
-            add(record)
-            seeds.add(short(record["id"]))
-            seed_texts[short(record["id"])] = word_counts(record)
-            extra += map(short, record.get("related_works") or ())
-    if missing:
-        run.warn(f"not in OpenAlex: {' '.join(missing)}")
+    for record in given_works(run, args, TEXT_FIELDS + ",referenced_works,related_works"):
+        add(record)
+        seeds.add(short(record["id"]))
+        seed_texts[short(record["id"])] = word_counts(record)
+        extra += map(short, record.get("related_works") or ())
     if not seeds:
         raise Fail("no seed is in OpenAlex")
-
-    def near():
-        return call(run, "/works", {"search.semantic": args.about, "per_page": 50, "select": "id"})["results"]
-
-    def citing(seed):
-        params = {"filter": f"cites:{seed}", "sample": CITERS, "seed": 1, "per_page": CITERS,
-                  "select": "id,referenced_works"}
-        return call(run, "/works", params)["results"]
 
     def texts(batch):
         query = {"filter": ",".join([f"openalex:{'|'.join(batch)}", *args.filter]), "per_page": PAGE,
@@ -593,8 +638,8 @@ def snowball(run, args):
         return workers.map(texts, [works[start:start + PAGE] for start in range(0, len(works), PAGE)])
 
     with pool() as workers:
-        search = workers.submit(near) if args.about else None
-        for records in workers.map(citing, sorted(seeds)):
+        search = workers.submit(near, run, args.about) if args.about else None
+        for records in workers.map(lambda seed: citing(run, seed), sorted(seeds)):
             for record in records:
                 add(record)
         scores = cocited(lists.values(), seeds)
@@ -618,7 +663,7 @@ def snowball(run, args):
     select, shape = view(args, True)
 
     def rows():
-        for work, record in resolve(run, entity, {work: work for work in ranked[:args.limit]}, select):
+        for work, record in resolve(run, "works", {work: work for work in ranked[:args.limit]}, select):
             if record:
                 score, links = scores.get(work, (0, 0))
                 yield {**shape(record), "links": links, "score": round(score, 4),
@@ -750,6 +795,13 @@ def arguments(argv):
                       help="leave out every W-ID in this file, for example the --out file of an earlier round")
     four.add_argument("--limit", type=positive, default=50)
     four.set_defaults(run=snowball)
+
+    five = commands.add_parser("expected", parents=[shared], help="what recent papers on a topic cite, and your references lack")
+    five.add_argument("ids", nargs="*", help="the references that you have, if any; - reads stdin")
+    five.add_argument("--about", required=True, help="the topic in one sentence, or the title and abstract")
+    five.add_argument("--since", type=int, metavar="YEAR", help="first year of the papers that are read; 5 years ago if left out")
+    five.add_argument("--limit", type=positive, default=50)
+    five.set_defaults(run=expected)
 
     three = commands.add_parser("oql", parents=[shared], help="run a query in the OpenAlex Query Language")
     three.add_argument("query")

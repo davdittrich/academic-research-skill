@@ -11,6 +11,7 @@ The count, cost, remaining budget, exact query and warnings go to stderr. A `WAR
 | Counts, shares, means, rankings, comparisons | `oa oql "get the count …"`: one call, no rows to add up |
 | A list of papers or a file of rows | `oa list works …` or `oa oql "get works …"` |
 | More papers like some known ones | `oa snowball …` |
+| The references that an article on a topic is expected to cite | `oa expected …` |
 | Known identifiers | `oa get …` |
 | An ID for a name | `oa list authors --search "…"` (or institutions, sources, topics, funders) |
 | PDFs or full text in bulk | the official CLI, see [Other tools](#other-tools) |
@@ -50,6 +51,11 @@ oa snowball W2741809807 10.1371/journal.pone.0011273 --about "effect of open acc
 # Next round: add the papers that fit as seeds, leave out what was read
 oa snowball W2741809807 10.1371/journal.pone.0011273 W2023783748 --about "effect of open access on citations" --exclude round1.csv --out round2.csv
 
+# What recent papers on a topic cite, before you have a reference
+oa expected --about "employment effects of the minimum wage" --limit 30
+# What the draft lacks: one DOI or ID in each line
+oa expected - --about "employment effects of the minimum wage" --out missing.csv < dois.txt
+
 # Identifiers in bulk: DOI, PMID, PMCID, arXiv or OpenAlex ID. Exit code 1 names each missing one
 oa get 10.7717/peerj.4375 pmid:29456894
 oa get - --out papers.csv < dois.txt
@@ -85,6 +91,20 @@ The order joins two rankings: how often a work stands in the same reference list
 
 A new round finds more than a longer list. In a test on 40 published reviews with 5 seeds each, 200 rows of one round held 26% of the hidden references. 100 rows, then 100 rows of a second round, held 32%. With 500 rows it was 35% against 44%. The second round used up to 15 papers that fit from the first 100 rows. Snowballing adds to a search and does not replace it. When the budget is used up, `papers.py similar` does the same work with Semantic Scholar and Crossref, without the ranking by text.
 
+## What reviewers expect
+
+Authors look for the references that reviewers will expect before they submit. `oa expected` names them from what recent papers do. It reads the 50 papers of the last five years that are closest in meaning to the topic. For each reference of the draft it also reads up to 100 recent papers that cite it. `links` is the number of these papers that cite the work. A close paper can itself be a row with `links` 0, because it shares references with the draft. The references of the draft are left out.
+
+1. Start with the topic only: the title and abstract, or one exact sentence. Run it once for each strand: the question, the method, the data.
+2. Keep the rows that fit, and run it again with their IDs. Papers that share references with the draft then set the order, not only the words of the topic.
+3. Read a work before you cite it. A high count shows that others cite it, not that it supports your statement.
+
+To take the DOIs out of a BibTeX file: `grep -oE '10\.[0-9]{4,}/[^ ,}"]+' references.bib | oa expected - --about "…"`.
+
+An article in a leading journal cites about 27% of the first 20 rows for its topic. With five known references it is about 30%. So name these rows to the user as candidates with their counts, not as gaps. New works and small strands have few links: search for them too. Letters of reviewers ask for what is left after this step, often recent or special work. No order found more than 4% of those requests in 20 rows.
+
+Do not rank by citations in all literature or by impact of the journal. Both were tested and name famous works from beside the topic, see [measurements.md](measurements.md).
+
 ## Access and budget
 
 The API works without a key, but all users of one network address share $0.10 a day, and lists stop at 10,000 rows. A free key from <https://openalex.org/settings/api> gives $1 a day and removes the row limit. The script reads `OPENALEX_API_KEY` from the environment, or else from the line `OPENALEX_API_KEY=…` in `~/.config/environment.d/openalex.conf`. The user creates the key and stores it. Never print it.
@@ -95,6 +115,7 @@ The API works without a key, but all users of one network address share $0.10 a 
 | List page (100 rows), table, or 100 identifiers | $0.0001 |
 | Search or semantic page, or a table on a search | $0.001 |
 | Relevance order, once for each search | $0.001 |
+| Expected | $0.001, and $0.0001 for each reference |
 | Snowball | $0.0001 for each seed, about $0.002 for the texts, $0.001 for `--about` |
 
 A text search with 10,000 rows costs $0.10. Filter by topic, year or type first. The script stops after the first page when the budget cannot pay for the rest.

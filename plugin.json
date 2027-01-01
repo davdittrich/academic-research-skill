@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "academic-research",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Find, read, check and cite scholarly papers with open sources, and carry out a literature review step by step. Searches OpenAlex, Semantic Scholar, OpenAIRE, PubMed, Crossref, arXiv, RePEc and more; screens, follows citations, reads open full texts and checks bibliographies.",
   "author": {
     "name": "Dennis Alexis Valin Dittrich",

@@ -59,7 +59,7 @@ papers search --sources econbiz --own 'econbiz=subject:"Experimental economics" 
 | `reviews` | Works that cite many papers of this network | Reviews, but also theses and books |
 | `authors`, `journals`, `institutions` | The sum of PageRank over their works | The column `papers` shows who writes much on it. The `id` works in `oa list works --filter author.id:A…` |
 
-Take 3 to 20 seeds from one topic: seeds from two topics give a network of both. A seed with more than 10,000 citations is not followed to the works that cite it; a warning says so. `--title` looks in titles only. At most 100 rows. New papers without a Crossref DOI are missing. If the service does not answer, use `papers similar` or `oa snowball`.
+Take 3 to 20 seeds from one topic: seeds from two topics give a network of both. A seed with more than 10,000 citations is not followed to the works that cite it; a warning says so. `--title` looks in titles only. At most 100 rows; published review reports (`Peer Review #1 of …`) are left out. New papers without a Crossref DOI are missing. If the service does not answer, use `papers similar` or `oa snowball`.
 
 `papers map` takes the reference lists of all papers from OpenAlex, or from Semantic Scholar and Crossref when OpenAlex refuses. It names the 20 works that most of them cite and that are not among them: about one in six fits, so judge them. Papers without any line are off the topic, new, or without a reference list; the script tells these apart.
 
@@ -88,8 +88,20 @@ Not used: the search of MPRA and of EconPapers (`robots.txt` closes both to prog
 ## What `papers check` catches
 
 - A title may differ from the registry in up to a tenth of its letters. So one changed word in a long title can pass: compare the `title` column with your line where it matters.
+- It reads BibTeX, RIS, PubMed exports, CSV files of this skill, Zotero or Scopus, and plain text with one reference in each line, in UTF-8 or the older Windows encoding. For a PDF or Word file, copy the list into a text file first.
+- It compares title, year, first author, volume and first page with the registry. `differs` gives the volume and pages that the registry has. In a plain line it compares no volume, and the first page only when the line gives a range (`67-81`). It does not compare the other authors, the name of the journal (too many short forms) or the last page.
+- `same paper as` in `notices` names entries that lead to one DOI, or to a working paper and its article. Two chapters that carry the DOI of their book are named too.
 - `ok` says that the paper exists as cited. It does not say that the paper supports your statement: that is what `papers quotes` and step 9 are for.
-- 50 DOIs take about 30 seconds. A reference without a DOI takes a second when OpenAlex has its title, else up to 10.
+- DOIs from before about 2002 can hold angle brackets, such as `10.1002/(SICI)1096-987X(199803)19:4<377::AID-JCC1>3.0.CO;2-P`. All commands read them.
+- An R package is found by its CRAN address. For programs and data sets a year after the first release is right, because a citation names the version. Packages that CRAN has archived have no DOI and come out as `not found`.
+- 30 DOIs take about 4 seconds, 200 about 15, 10 arXiv papers 7 to 9, and 40 references without a DOI about 20. A reference that OpenAlex does not have takes 1.5 seconds more, because Crossref answers one search at a time. When a command is stopped, run it again: it goes on from the saved answers.
+- A reference line is compared by its DOI, PMID or PMCID when it has one, else by its title. The arXiv number in a longer line is not compared: a wrong one passes.
+- Without a DOI, a title of fewer than 15 letters (`Bowling alone`) is matched only when the line starts with the authors and holds the right first author and year.
+- A retracted paper is also known by the mark in its title (`RETRACTED ARTICLE:`), which does not count as a difference.
+
+## What `papers cite` writes
+
+BibTeX styles write titles in small letters. The script puts braces around words that need their capitals: `{DNA}`, `{AlphaFold}`, and names in a title written like a sentence. It cannot tell a name from other words when a title has a capital on each word (`Trust in Germany`, `Hepatitis A Vaccination`): add those braces yourself. Mathematics and TeX commands in a title stay as they are (`$$\Lambda $$CDM` becomes `{$\Lambda$}{CDM}`), and a dollar sign that means money is escaped.
 
 ## What became of a paper
 
@@ -109,8 +121,8 @@ Not used: the search of MPRA and of EconPapers (`robots.txt` closes both to prog
 ## Limits
 
 - Semantic Scholar refuses many requests in a row, also with a key and below its limit. The script tries for about a minute. After a failure repeat the command: the answers it already has are saved.
-- Crossref answers one request at a time, and a search takes it 5 to 10 seconds. The script asks OpenAlex for titles first ($0.001 each). When the OpenAlex budget is used up, `papers check`, `papers read` and `papers map` still work, but slowly.
-- PubMed: 3 requests a second. arXiv: one request in 3 seconds. Crossref and Semantic Scholar: one request a second, for all your programs together. CORE: 10 a minute. Crossref records of single DOIs: four a second. The script waits by itself, also when several commands run at the same time.
+- Crossref answers one request at a time, and a search takes it 5 to 10 seconds. The script asks OpenAlex for titles first ($0.001 for up to 25). When the OpenAlex budget is used up, `papers check`, `papers read` and `papers map` still work, but slowly.
+- PubMed: 3 requests a second. arXiv: one request in 3 seconds, which answers for 50 papers. Crossref and Semantic Scholar: one request a second, for all your programs together. CORE: 10 a minute. Crossref records of single DOIs: four a second. The script waits by itself, also when several commands run at the same time.
 - CORE holds the text of many papers, but `core.ac.uk` lets only people open the files. `papers read` takes the text, and names the address when there is none.
 - Who publishes results that come from Semantic Scholar, OpenAIRE or FLoRA must name them as sources; their licences ask for that. The search log shows which source gave what.
 - OpenAIRE: its answers allow 7,200 requests an hour without a key; its documentation says 60. A query of 1,000 rows takes 10 to 20.

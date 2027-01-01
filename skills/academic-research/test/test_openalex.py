@@ -8,6 +8,7 @@ OPENALEX_LIVE=1 also runs every documented command on the live API (about $0.02 
 import collections
 import contextlib
 import csv
+import datetime
 import io
 import json
 import os
@@ -81,7 +82,7 @@ class Api(BaseHTTPRequestHandler):
         pairs = parse_qsl(url.query)
         params = {**dict(pairs), **(body or {})}
         self.server.seen.append((unquote(url.path), pairs, dict(self.headers), body))
-        if self.server.meeting and re.search(self.server.meeting[0], unquote(self.path)):
+        if self.server.meeting and not self.server.met and re.search(self.server.meeting[0], unquote(self.path)):
             with contextlib.suppress(threading.BrokenBarrierError):
                 self.server.meeting[1].wait(2)
                 self.server.met = True
@@ -104,11 +105,12 @@ class Api(BaseHTTPRequestHandler):
             return self.reply(200, work(known[key])) if key in known else self.reply(404, {"message": "no"})
         size = int(params["per_page"])
         if params.get("filter", "").startswith("cites:"):
-            lists = CITING.get(params["filter"][6:], {})
+            lists = CITING.get(params["filter"][6:].partition(",")[0], {})
             rows = [{"id": work(n)["id"], "referenced_works": [work(m)["id"] for m in refs]} for n, refs in lists.items()]
             return self.reply(200, {"meta": {"count": len(rows)}, "results": rows})
         if "search.semantic" in params:
-            return self.reply(200, {"meta": {"count": 2}, "results": [work(500), work(51)]})
+            return self.reply(200, {"meta": {"count": 2}, "results": [
+                {**work(n), "referenced_works": [work(m)["id"] for m in refs]} for n, refs in self.server.near.items()]})
         if params.get("filter", "").startswith(("doi:", "openalex:")):
             field, _, values = params["filter"].partition(",")[0].partition(":")
             wanted = [v.lower().removeprefix("10.1000/").removeprefix("w") for v in values.split("|")]
@@ -139,6 +141,7 @@ class OpenAlexTest(unittest.TestCase):
     def setUp(self):
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Api)
         self.server.seen, self.server.failures, self.server.groups = [], [], []
+        self.server.near = {500: [], 51: []}
         self.server.left, self.server.meeting, self.server.met = "0.5", None, False
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
@@ -390,7 +393,7 @@ class OpenAlexTest(unittest.TestCase):
         self.assertFalse(self.server.seen)
 
     def test_snowball_searches_while_it_reads_citations(self):
-        for other in ("cites:W1&", "openalex:W50"):  # the citations, then the texts of the co-cited works
+        for other in ("cites:W1,", "openalex:W50"):  # the citations, then the texts of the co-cited works
             with self.subTest(other):
                 self.server.meeting, self.server.met = (f"search.semantic|{other}", threading.Barrier(2)), False
                 self.run_cli("snowball", "W1", "W2", "--about", "trust", "--fresh")
@@ -400,6 +403,37 @@ class OpenAlexTest(unittest.TestCase):
         code, rows = self.run_cli("snowball", "W1", "W2", "10.1000/9999")
         self.assertEqual((code, rows[0]["id"]), (0, "W50"))
         self.assertIn("WARNING: not in OpenAlex: 10.1000/9999", self.err)
+
+    def test_expected_without_references_counts_recent_papers(self):
+        self.server.near = {500: [70, 71, 72], 51: [71, 72], 52: [72, 500]}
+        code, rows = self.run_cli("expected", "--about", "trust and culture", "--since", "2021")
+        self.assertEqual((code, [(row["id"], row["links"]) for row in rows]), (0, [("W72", "3"), ("W71", "2"), ("W500", "1"), ("W70", "1")]))
+        self.assertIn("3 recent papers", self.err)
+        (_, sent, *_), *_ = [one for one in self.server.seen if "search.semantic" in dict(one[1])]
+        self.assertEqual((dict(sent)["search.semantic"], dict(sent)["filter"]), ("trust and culture", "type:!peer-review,publication_year:>2020"))
+
+    def test_expected_with_references_follows_those_who_share_them(self):
+        self.server.near = {500: [70, 71], 51: [70, 71], 52: [1, 2, 80], 53: [80, 1]}
+        code, rows = self.run_cli("expected", "W1", "10.1000/2", "10.1000/9999", "--about", "trust")
+        self.assertEqual(code, 0)
+        self.assertEqual([row["id"] for row in rows][0], "W50")  # two papers that cite both references cite it
+        self.assertEqual({row["id"]: row["links"] for row in rows}["W80"], "3")  # the lists of 903, 52 and 53
+        self.assertEqual({row["id"]: row["links"] for row in rows}["W902"], "0")  # it cites W1, and nobody cites it yet
+        self.assertNotIn("W500", self.ids(rows))  # near the topic, but shares nothing with the draft
+        self.assertFalse({"W1", "W2"} & self.ids(rows))
+        self.assertIn("WARNING: not in OpenAlex: 10.1000/9999", self.err)
+        filters = [dict(one[1]).get("filter", "") for one in self.server.seen]
+        years = f"publication_year:>{datetime.date.today().year - 6}"  # five years and this one
+        self.assertEqual({one for one in filters if "publication_year" in one}, {f"type:!peer-review,{years}", f"cites:W1,type:!peer-review,{years}", f"cites:W2,type:!peer-review,{years}"})
+        self.assertRegex(self.err, r"# query: .* on: trust; 2 references: W1 W2\n")
+
+    def test_expected_falls_back_to_the_count(self):
+        self.server.near = {500: [70, 71], 51: [70]}
+        code, rows = self.run_cli("expected", "W7", "--about", "trust")  # nobody near cites it
+        self.assertEqual((code, rows[0]["id"]), (0, "W70"))
+        self.assertIn("WARNING: no recent paper shares a reference", self.err)
+        self.server.near = {}
+        self.assertEqual(self.run_cli("expected", "--about", "nonsense")[0], 1)
 
     def test_a_repeated_run_costs_nothing(self):
         first = self.run_cli("list", "works", "--limit", "250")
@@ -446,7 +480,7 @@ class LiveTest(unittest.TestCase):
         for argv in documented():
             if argv[0] == "oql":
                 argv = [*argv[:2], "--check"]  # free
-            elif argv[0] == "get" and "-" in argv:
+            elif "-" in argv:  # reads stdin
                 continue
             elif argv[0] == "list" and "--sample" not in argv and "--group-by" not in argv:
                 argv = [*argv, "--limit", "1"]

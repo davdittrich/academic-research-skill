@@ -63,6 +63,7 @@ Ask in your own words. The agent loads the skill when a request is about scholar
 - "What is known about the effect of default options on organ donation? Give me the main reviews."
 - "Do a literature review on trust games across cultures. Here is my Scopus export."
 - "Check the bibliography in `paper.bib`. Is anything retracted or wrong?"
+- "Which references will reviewers expect in my paper on the minimum wage? My draft is `paper.bib`."
 - "Which papers that cite this DOI came out since 2024?"
 - "Get me the methods section of arXiv:1706.03762."
 - "How many papers on kelp appeared each year since 2015, and how many are open access?"
@@ -87,10 +88,11 @@ python3 scripts/openalex.py list authors --search "Jennifer Doudna" --limit 5
 | Add your own exports | `papers search --add` | Records from Scopus, PsycINFO, Zotero and others (RIS, BibTeX), merged with the rest |
 | Screen | `papers rank` | The next papers to judge, best first. The order improves with each paper you include or exclude |
 | Find more like these | `oa snowball`, `papers similar` | Papers that are cited together with papers you know |
+| Know what reviewers expect | `oa expected` | The works that recent papers on your topic cite and your draft lacks, with the number of papers that cite each. A close paper that shares your references can be listed with 0 |
 | Look around | `papers network` | Later work, the papers a field rests on, reviews, and the leading authors, journals and institutions |
 | Connect | `papers path`, `papers map` | How two papers are linked, or a picture of many as one web page. The map also names works that several of your papers cite and you do not have, retracted works they cite, and papers that share authors |
 | Read | `papers read` | The open full text as plain text, with the line number of each section |
-| Check references | `papers check` | Wrong, missing and retracted references, and also known replications, published versions of working papers, and public data |
+| Check references | `papers check` | Wrong, missing, repeated and retracted references, and also known replications, published versions of working papers, and public data. It reads BibTeX, RIS and CSV files, for example from Zotero, and plain lists with one reference in each line |
 | Check claims | `papers quotes` | Whether each quote, and each number in its claim, is in the paper, and on which PDF page |
 | Cite | `papers cite` | BibTeX, RIS, CSL-JSON, or a style such as APA |
 | Count | `oa list`, `oa oql` | Publications, citations and open access by author, institution, field or year |
@@ -105,6 +107,7 @@ python3 scripts/openalex.py list authors --search "Jennifer Doudna" --limit 5
 | [OpenAIRE](https://graph.openaire.eu) | All fields, repositories, data sets |
 | [Semantic Scholar](https://www.semanticscholar.org) (Ammar et al., 2018) | All fields, citations |
 | [Crossref](https://www.crossref.org) (Hendricks et al., 2020) | DOI records, chapters, retraction notices, including those of [Retraction Watch](https://www.crossref.org/documentation/retrieve-metadata/retraction-watch/) |
+| [DataCite](https://datacite.org) | DOI records of arXiv papers and data sets |
 | [PubMed](https://pubmed.ncbi.nlm.nih.gov), [Europe PMC](https://europepmc.org) | Medicine, biology, health, psychology; preprints from bioRxiv and medRxiv |
 | [arXiv](https://arxiv.org) | Computer science, machine learning, physics, statistics |
 | [EconBiz](https://www.econbiz.de), [RePEc NEP](https://nep.repec.org) | Economics, with the newest working papers |
@@ -160,11 +163,11 @@ flowchart TD
 
 **Ranking.** `rank()` compares papers by the words of title and abstract and by the works they cite. The words are weighted with TF-IDF (Salton & Buckley, 1988). Included papers pull the query towards them and excluded ones push it away. Shared references are the idea behind bibliographic coupling (Kessler, 1963). Reciprocal rank fusion (Cormack et al., 2009) joins this order with the order of the search.
 
-**Following citations.** `cocited()` scores a paper by how often it stands in the same reference list as your papers, known as co-citation (Small, 1973). Long lists count less. The view `important` of `papers network` uses the PageRank (Brin & Page, 1998) that Inciteful computes.
+**Following citations.** `cocited()` scores a paper by how often it stands in the same reference list as your papers, known as co-citation (Small, 1973). Long lists count less. `expected()` gives the same score to the works that recent papers on your topic cite and your draft lacks. Without a draft it counts the papers that cite each work. The view `important` of `papers network` uses the PageRank (Brin & Page, 1998) that Inciteful computes.
 
 **Reading.** `full_text()` takes the best copy first: XML from PubMed Central, then arXiv, then bioRxiv or medRxiv, then an open PDF. Texts in CORE and the copies that Semantic Scholar knows come after these.
 
-**Checking.** `check()` looks up each DOI in the registry and compares title, first author and year. A reference without a DOI is searched by title in OpenAlex and then in Crossref. The verdict `unknown` means that a source did not answer. It is kept apart from `not found`, because a failed lookup does not show that a paper was invented.
+**Checking.** `check()` looks up each DOI in the registry and compares title, first author, year, volume and first page. When volume or page differs, it names what the registry has. A reference without a DOI is searched by title in OpenAlex and then in Crossref. The verdict `unknown` means that a source did not answer. It is kept apart from `not found`, because a failed lookup does not show that a paper was invented.
 
 **Staying within limits.** `turn()` keeps one clock for all running commands, so that two searches at the same time do not exceed the limit of a service. Answers are saved for 24 hours in `~/.cache/academic-research`.
 
@@ -175,17 +178,20 @@ flowchart TD
 | Screening and networks | the same | `rank`, `similar`, `network`, `path`, `citation_map` |
 | Full text and quotes | the same | `read`, `full_text`, `headings`, `quotes` |
 | References | the same | `check`, `compare`, `find_reference`, `cite` |
-| OpenAlex, cache, ranking | `skills/academic-research/scripts/openalex.py` | `call`, `snowball`, `cocited`, `similar`, `fused`, `oql` |
+| OpenAlex, cache, ranking | `skills/academic-research/scripts/openalex.py` | `call`, `snowball`, `expected`, `cocited`, `similar`, `fused`, `oql` |
 
 ## How well it works
 
 The parts were tested against published reviews and labelled data. The main results:
 
-- **Checking references.** All 25 real references passed, with and without a DOI. All 25 with a wrong year and all 25 with a wrong first author were flagged. Of 25 references with a half-invented title, 23 were flagged. The other two lines also held the right title.
+- **Checking references.** All 25 real references passed, with and without a DOI. All 25 with a wrong year and all 25 with a wrong first author were flagged. Of 25 references with a half-invented title, 23 were flagged. The other two lines also held the right title. Of references with a forged volume, all 197 were named, and of those with a forged first page 218 of 233.
+- **Few wrong alarms.** 776 of 777 random Crossref records agreed with their own entry in BibTeX and in two plain lines. The exception was a correction notice whose title holds the DOI of another paper.
+- **Retracted papers without a DOI.** 23 of 25 were named as retracted.
+- **What reviewers expect.** From 24 articles, 10 references each were hidden. The first 20 rows of `oa expected` held 22% of them, so judge the list and do not take it as complete.
 - **Screening order.** On 18 labelled reviews from the SYNERGY data (De Bruin et al., 2023), the first 10% of the ranked papers held 69% of the relevant ones. With words alone it was 63%.
 - **Open full text.** Programs could read an open copy of 38 of 90 papers from nine reviews, and of 38 of 100 papers from economics.
 - **One query is not enough.** In nine reviews on health and psychology, the first 100 rows of OpenAlex and of PubMed together held 24% of the papers that the reviews cite. This is why the skill uses several queries and follows citations.
-- **Speed.** For ten papers, checking takes about 5 seconds, and reading or citing as BibTeX about 4. A style such as APA takes longer, because doi.org writes each entry separately.
+- **Speed.** For ten papers, checking takes about 5 seconds, and reading or citing as BibTeX about 4. Checking 200 references with a DOI takes about 15 seconds. Without a DOI, 40 take about 20, and longer when OpenAlex does not have them, because Crossref answers one search at a time. A style such as APA takes longer, because doi.org writes each entry separately.
 
 [references/measurements.md](skills/academic-research/references/measurements.md) has all tests, including the methods that were tried and dropped. The tests measure single steps. Whole reviews with and without the skill have not been compared yet.
 
