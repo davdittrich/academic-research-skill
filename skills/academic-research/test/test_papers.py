@@ -382,6 +382,9 @@ class PapersTest(unittest.TestCase):
         for source, name, form in ((papers.from_arxiv, "search_query", 'all:"e-learn*"'), (papers.from_s2, "query", '"e-learn*"')):  # both ignore the star, and find nothing without the quotes
             source(openalex.Run(True), "e-learn*", None, None, None, 5)
             self.assertEqual(self.server.seen[-1][1][name], form)
+        for query, source, told in (("e-learn* trust*", "s2", True), ('"trust gam*"', "arxiv", True), ("e-learn*", "pubmed", False), ("trust*", "s2", False)):
+            self.rows("search", query, "--sources", source)
+            self.assertEqual("ignore the star" in self.err, told, query)
 
     def test_pubmed_reports_and_chapters(self):
         def book(pmid, title, chapter=""):
@@ -446,6 +449,10 @@ class PapersTest(unittest.TestCase):
         marks.write_text("id,mark\nW1,exclude\n")
         self.rows("rank", found, "--marks", marks)
         self.assertRegex(self.err, "not in the files.*: 1; give all files: w1")
+        found.write_text("id,title,doi\nW2,One,10.1000/x\nW1,One,10.1000/x\nW2,One,10.1000/x\n")  # three exports
+        marks.write_text("id,mark\nW2,exclude\nW1,include\n")
+        self.rows("rank", found, "--marks", marks)
+        self.assertIn("1 included, 0 unsure, 0 excluded", self.err)
 
     def test_identifiers_in_an_address(self):
         for end in ("/full", "/abstract", "/pdf", "/epdf", "/full/html"):
@@ -614,7 +621,7 @@ class PapersTest(unittest.TestCase):
     def test_network_reads_the_works_that_cite(self):
         """First those that cite most seeds, then by citations a year, which count three times for those that build on a seed."""
         real, year = Sources.on_s2, datetime.date.today().year
-        lists = {"DOI:10.1000/seed": [("a", year - 9, 100), ("b", year, 20), ("c", year - 2, 1), ("old", 2001, 900), ("e", year, 15), ("f", year, 0)], "PMID:7": [("c", year - 2, 1)]}
+        lists = {"DOI:10.1000/seed": [("a", year - 9, 100), ("b", year, 20), ("c", year - 2, 1), ("old", 2001, 900), ("e", year, 15), ("f", year, 0), ("a", year - 9, 100), ("e", year, 15)], "PMID:7": [("c", year - 2, 1)]}
 
         def on_s2(handler, rest, params):
             if not rest.endswith("/citations"):
@@ -623,7 +630,7 @@ class PapersTest(unittest.TestCase):
             if cited is None:
                 return handler.reply({"error": "none"}, 404)
             start = int(params["offset"])
-            part = [{"citingPaper": {"paperId": name, "title": f"Trust {name}", "year": when, "citationCount": n}, "isInfluential": name in "ef"} for name, when, n in cited[start:start + 2]]
+            part = [{"citingPaper": {"paperId": name, "title": f"Trust {name}", "year": when, "citationCount": n}, "isInfluential": name in "ef" and (name, start) != ("e", 6)} for name, when, n in cited[start:start + 2]]
             handler.reply({"data": part + [{"citingPaper": {"paperId": None}}], **({"next": start + 2} if len(cited) > start + 2 else {})})
 
         seeds = ("10.1000/seed", "pmid:7", "--show", "citing")
@@ -633,9 +640,36 @@ class PapersTest(unittest.TestCase):
             self.assertEqual([row["id"] for row in self.rows("network", *seeds, "--since", "2010", "--title", "nobody OR trus", "--limit", "2")], ["10.1000/c", "10.1000/e"])
             self.rows("network", "10.1000/seed", "pmid:8", "--show", "citing")
             self.assertIn("not in Semantic Scholar: pmid:8", self.err)
+            excluded = self.file("read.csv", "id,doi\n" + "".join(f"10.1000/{name},10.1000/{name}\n" for name in ("c", "e")))
+            with mock.patch.object(papers, "S2_BATCH", 2):  # all of the first request are known
+                self.assertEqual([row["id"] for row in self.rows("network", *seeds, "--limit", "2", "--exclude", excluded)], ["10.1000/old", "10.1000/b"])
+            batches = [[{"id": "a", "title": "A"}, {"id": "b", "title": 'Review for "A"'}], [{"id": "c", "title": "C"}]]
+            self.assertEqual(len(papers.new_ones(openalex.Run(), mock.Mock(exclude={"x"}, limit=2), [0, 1], lambda batch: batches[batch[0]], 1)), 3)  # a report is no paper
+            log = self.folder / "log.md"
+            for busy, left in (("PMID:7", "10.1000/seed"), ("DOI:10.1000/seed", "pmid:7")):
+                self.server.seen.clear()
+                with mock.patch.object(Sources, "on_s2", lambda handler, rest, params: handler.reply({}, 429) if busy in rest else on_s2(handler, rest, params)):
+                    self.assertIn("10.1000/c", [row["id"] for row in self.rows("network", *seeds, "--title", "none OR trust", "--fresh", "--log", log)])
+                self.assertRegex(self.err, "WARNING: works that cite .* are missing, run it again later: .*429")
+                self.assertIn(f"`cite {left}, title", log.read_text())
+            tries = collections.Counter()
+
+            def one_slow(handler, rest, params):
+                tries[rest] += 1
+                last = rest.startswith("paper/PMID:9") and tries[rest] == 1
+                return handler.reply({}, 429) if "PMID:8" in rest or last else on_s2(handler, rest, params)
+            lists["PMID:9"] = lists["PMID:7"]
+            with mock.patch.object(Sources, "on_s2", one_slow):
+                self.rows("network", "pmid:8", *seeds[:2], "pmid:9", "--show", "citing", "--title", "none OR trust", "--fresh")
+            self.assertIn("works that cite pmid:8 are missing", self.err)  # the last seed had its second try
+            with mock.patch.object(Sources, "on_s2", lambda handler, rest, params: handler.reply({"message": "busy"}) if rest == "paper/batch" else on_s2(handler, rest, params)):
+                self.rows("network", *seeds, "--title", "none OR trust", "--fresh", code=1)  # an object in place of the list
+                self.assertIn("ERROR: s2: the answer is no record", self.err)
         with mock.patch.object(Sources, "on_s2", lambda handler, *_: handler.reply({}, 429)):
             self.assertEqual([row["id"] for row in self.rows("network", *seeds, "--fresh")], ["W2", "W3", "W1"])
             self.assertIn("not all of these cite", self.err)
+            with mock.patch("sys.stdin", io.StringIO("10.1000/seed\npmid:7\n")):  # the second server needs them too
+                self.assertEqual([row["id"] for row in self.rows("network", "-", "--show", "citing", "--fresh")], ["W2", "W3", "W1"])
 
     def test_the_journal_of_a_reference(self):
         for given, registry, right in (
@@ -987,7 +1021,9 @@ class PapersTest(unittest.TestCase):
         russian = "\u0427\u0443\u0436\u043e\u0435 \u043d\u0435\u0431\u043e"
         for raw, lines in ((f'<meta http-equiv=x content="text/html; charset=windows-1251"><p>{russian}'.encode("cp1251"), [russian]),
                            (b"1. Introduction\nOne line\nThe next", ["1. Introduction", "One line", "The next"]),
-                           (b"<html><head><title>T</title><body><p>Text", ["Text"])):
+                           (b"<html><head><title>T</title><body><p>Text", ["Text"]),
+                           (b"<html><body><p>Before</p><h1>T</h1><p>After</p>", ["Before", "# T", "After"]),
+                           (b"<html><body><div>Menu</div><h1>T</h1><div id=app></div>", [])):
             self.assertEqual(papers.web_lines(raw), lines)
         for raw in (b"PK\3\4\0\0", russian.encode("cp1251")):
             with self.assertRaises(papers.Fail):
@@ -1060,6 +1096,12 @@ class PapersTest(unittest.TestCase):
             with mock.patch.object(papers, "pdf_lines", lambda _: text):
                 self.rows("read", "10.1000/s", "--folder", folder)
             self.assertEqual((mine.read_bytes(), len(list(folder.glob("*.pdf")))), (b"mine", files))
+        with mock.patch.object(Path, "exists", return_value=False):  # it came in after the look
+            self.assertEqual(papers.kept(mine, b"new")[0].name, "10.1000_s_3.pdf")
+        self.assertEqual(mine.read_bytes(), b"mine")
+        with self.assertRaises(TypeError):
+            papers.kept(folder / "half.pdf", "no bytes")
+        self.assertFalse((folder / "half.pdf").exists())
 
     def test_texts_of_two_files_with_one_name_in_two_runs(self):
         for name in ("a", "b"):
@@ -1081,6 +1123,13 @@ class PapersTest(unittest.TestCase):
                 "osf.io/preprints/abc and again https://osf.io/9av87/?view_only=8bb92</p>")
         with mock.patch.object(Sources, "on_files", lambda source, *_: source.reply(text)):
             row, = self.rows("read", f"{self.base}/files/page", "--folder", self.folder)
+            named = [f"{self.base}/files/10.1000/nowhere", "10.1000/nowhere"]  # no index knows this DOI
+            self.assertEqual([one["status"] for one in self.rows("read", *named, "--folder", self.folder)], ["web page", "nothing"])
+        other = {"raw": f"{self.base}/files/10.1000/paper.pdf", "name": "other", "lines": [], "route": None, "paper": {"doi": "10.1000/paper", "title": TITLE, "authors": "Joyce Berg"}}
+        index = {**other, "raw": f"{self.base}/files/12345", "name": "index"}  # a page such as that of PubMed
+        with mock.patch.object(papers, "pdf_lines", lambda _: ["The ecology of moss", "Ann Lee"]):
+            papers.add_given_pages(openalex.Run(), [other, index], self.folder)
+        self.assertEqual((other["lines"], index["lines"]), ([], []))
         self.assertEqual(row["data"], "https://osf.io/9av87/?view_only=8bb92 https://github.com/me/trust-game https://doi.org/10.7910/DVN/MJK1L5")
 
     def test_without_budget_works_are_asked_alone(self):
@@ -1453,7 +1502,26 @@ class PapersTest(unittest.TestCase):
         note = "Minimum Wages: Comment by David Neumark. Published in volume 90, issue 5, pages 1362-1396 of American Economic Review"
         index = {word: [at] for at, word in enumerate(dict.fromkeys(note.split()))}
         self.assertEqual(openalex.abstract(index), "")
-        self.assertEqual(openalex.abstract({"We": [0], "ask": [1]}), "We ask")
+        for text in ("We ask", "We ask. Published in volume 90, issue 5, it was wrong. This corrects that."):
+            self.assertEqual(openalex.abstract({word: [n] for n, word in enumerate(text.split())}), text)
+
+    def test_odd_forms_of_good_records(self):
+        for service, body, good in (("crossref", None, False), ("datacite", None, False), ("s2", {"ids": []}, True)):
+            with mock.patch.object(papers, "fetch", lambda *_, check, **more: [check(b"[]"), b"[]"][1]), self.subTest(service):
+                if good:
+                    self.assertEqual(papers.fetch_json(openalex.Run(), service, body=body), [])
+                else:
+                    with self.assertRaises(papers.Fail):
+                        papers.fetch_json(openalex.Run(), service, body=body)
+        self.assertEqual(papers.facts({"title": ["RETRACTED ARTICLE: Trust"], "subtitle": ["Evidence from Italy"]})["title"], "Trust: Evidence from Italy")
+        self.assertTrue(papers.fuller(r"Skoda, {\v S}tefan Jan", "Skoda, Stefan"))
+        self.assertFalse(papers.fuller("Muller, Jan", r'M{\"u}ller, Jan'))  # the accent still counts
+        book = {"title": "Trust", "author_name": ["Bo Li", " "], "first_publish_year": 2019}
+        with mock.patch.object(papers, "fetch_json", return_value={"docs": [book]}):
+            self.assertEqual(papers.book(openalex.Run(), {"title": "Trust", "author": "Li, Bo", "year": "2019"})["author"], [{"family": "Li"}])
+        with self.assertRaises(TypeError):
+            papers.kept(self.folder / "a.pdf", "no bytes")
+        self.assertEqual(list(self.folder.glob("a*")), [])
 
     def test_years_for_inspire(self):
         self.rows("search", "axion OR leptogenesis", "--sources", "inspire", "--since", "2024")
@@ -1625,9 +1693,9 @@ class PapersTest(unittest.TestCase):
         self.assertEqual(out.getvalue().split(), ["id,title", "10.1000/untitled,"])
 
     def test_a_minus_sign_with_a_space(self):
-        text = "HbA1c fell (\u2212 0.11%, 95%CI: \u2212 0.50% to 0.28%) vs. \u2212 3 and then 9 \u2212 7 points"
+        text = "HbA1c fell (\u2212 0.11%, 95%CI: \u2212 0.50% to 0.28%) vs. \u2212 3 and then 9 \u2212 7 points; \u2212 .12, \u2212 8,5 and \u2212 191 000"
         (self.folder / "a.txt").write_text(text, encoding="utf-8")
-        for claim, verdict in (("-0.11 (-0.50 to 0.28), -3, 9 and 7", "found"), ("0.11", "found"), ("-7", "number not in quote: -7"), ("-0.28", "number not in quote: -0.28")):
+        for claim, verdict in (("-0.11 (-0.50 to 0.28), -3, 9 and 7", "found"), ("0.11", "found"), ("-.12", "found"), ("-8.5", "found"), ("-191000", "found"), ("-7", "number not in quote: -7"), ("-0.28", "number not in quote: -0.28")):
             (self.folder / "e.csv").write_text(f'file,quote,claim\na.txt,"{text}","{claim}"\n', encoding="utf-8")
             self.assertEqual(self.rows("quotes", self.folder / "e.csv", code=verdict != "found")[0]["verdict"], verdict)
 
@@ -2115,6 +2183,9 @@ class PapersTest(unittest.TestCase):
                  ("3.5, 1.24, 1,176 or 140,190", "samples [3,5] F(1,24) F1 (1,176) [140 190]"): "number not in quote: 3.5 1.24 1,176 140,190",
                  ("F(1, 176) = 2.9", "there was F(1,176) = 2.9 in it"): "found",
                  ("8.5% and 1.31 to 2.68", "it was (8,5 %) and [1,31-2,68] there"): "found",
+                 ("100,200 participants", "we saw 100, 200 and 300 participants"): "number not in quote: 100,200",
+                 ("100,200,300 or 200,300", "doses of 100, 200, 300, or 400 mg"): "number not in quote: 100,200,300 200,300",
+                 ("11,600 and 12,300", "we asked 11, 600 and 12, 300 people"): "found",
                  ("49% in 401(k) plans", "a rate of 49% in such plans"): "found",
                  ("Article 6.1(f) and 12.5(a)", "see Article 6.1(f) and 12.5(a) of it"): "found"}
         (self.folder / "a.txt").write_text("\n".join(quote for _, quote in cases))
@@ -2122,7 +2193,7 @@ class PapersTest(unittest.TestCase):
         with table.open("w", newline="") as stream:
             csv.writer(stream).writerows([("file", "claim", "quote"), *(("a.txt", *case) for case in cases)])
         self.assertEqual([row["verdict"] for row in self.rows("quotes", table, code=1)], list(cases.values()))
-        self.assertIn("10 of 26 quotes", self.err)
+        self.assertIn("12 of 29 quotes", self.err)
 
     def test_studies_with_other_numbers_pass(self):
         """A balance tests one sentence. `quotes` compares `claim`, so the sentence has its own column."""
@@ -2827,6 +2898,7 @@ class PapersTest(unittest.TestCase):
                  "Ho, T.-H. J. M., & Beethoven, L. van, Jr. (2019). Trust? Science, 349(6251), 1\u201312."),
                 ({"author": many, "page": "e7", **journal}, ", ".join(["Name1, A.-B."] + [f"Name{n}, A." for n in range(2, 20)]) + ", \u2026 Name21, A. (2019). Trust? Science, 349(6251), Article e7."),
                 ({"author": [], "editor": [person("Edward", "Harcourt")], "type": "book", "container-title": ["A series"], "publisher": "OUP"}, "Harcourt, E. (Ed.). (2019). Trust? OUP."),
+                ({"author": [], "editor": [{"name": ""}], "type": "book", "publisher": "OUP"}, "Trust? (2019). OUP."),
                 ({"editor": [person("Edward", "Harcourt"), person("Bo", "Li")], "type": "book-chapter", "container-title": ["A book"], "publisher": "OUP", "page": "3-20"},
                  "Berg, J. (2019). Trust? In E. Harcourt & B. Li (Eds.), A book (pp. 3\u201320). OUP."),
                 ({"type": "book-chapter", "container-title": ["A book"], "page": "7-7"}, "Berg, J. (2019). Trust? In A book (p. 7)."),

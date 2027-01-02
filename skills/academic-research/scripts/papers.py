@@ -252,6 +252,8 @@ def fetch_json(run, service, path="", params=None, accept="application/json", bo
             answer = json.loads(raw)
         except ValueError:  # some hosts answer 200 with a page for people
             raise Fail(f"{service}: the answer is not JSON") from None
+        if not isinstance(answer, list if body and not needs else dict):  # only a batch gives a list
+            raise Fail(f"{service}: the answer is no record")
         if needs and answer.get(needs) is None:
             raise Fail(f"{service}: {answer.get('errMsg') or answer.get('message') or 'no result list'}")
         return answer
@@ -516,7 +518,7 @@ def pubmed_row(article):
     book = article.find("BookDocument")
     record, paper = (article.find("MedlineCitation"), article.find("MedlineCitation/Article")) if book is None else (book, book)
     ids = {node.get("IdType"): (node.text or "").strip()
-           for node in article.findall("PubmedData/ArticleIdList/ArticleId") + paper.findall("ArticleIdList/ArticleId")}
+           for node in article.findall("*/ArticleIdList/ArticleId")}  # those of its references lie deeper
     dates = [plain(paper.find(path)) for path in ("Journal/JournalIssue/PubDate", "ArticleDate", "Book/PubDate")]
     year = re.search(r"\b(1[6-9]|20)\d\d", " ".join(dates))
     kinds = [plain(node) for node in paper.findall("PublicationTypeList/PublicationType") + paper.findall("PublicationType")]
@@ -1035,14 +1037,14 @@ def screened(run, args):
     names = {name: name for name in marks}  # every identifier of a marked paper: a later search can give it another id
     place = {name: n for n, name in enumerate(marks)}
 
-    def last(given):
-        return max(given, key=place.get, default=None)
+    def last(row):
+        return max((names[name] for name in numbers(row) & names.keys()), key=place.get, default=None)
 
     for row in (row for _, rows in lists for row in rows):
-        if given := numbers(row) & marks.keys():
-            names.update(dict.fromkeys(numbers(row), last(given)))
+        if name := last(row):
+            names.update(dict.fromkeys(numbers(row), name))
     papers = merge(lists)
-    marked = [last({names[name] for name in numbers(row) & names.keys()}) for row in papers]
+    marked = [last(row) for row in papers]
     there = {name for row in papers for name in numbers(row)}
     if lost := {name for name in marks if name not in there and names[name] not in marked}:
         run.warn(f"marked, but not in the files and so without effect: {len(lost)}; give all files: {' '.join(sorted(lost)[:5])}" + " \u2026" * (len(lost) > 5))
@@ -1184,34 +1186,63 @@ def s2_names(run, args):
     return names
 
 
+def new_ones(run, args, order, details, size=S2_BATCH):
+    """The rows of the first papers; behind --exclude it reads on until enough of them are new."""
+    rows = []
+    for batch in openalex.chunks(order, size):
+        try:
+            rows += details(batch)
+        except Fail as problem:
+            if not rows:
+                raise
+            run.warn(f"fewer new papers than there are, run it again later: {problem}")
+            break
+        if not args.exclude or sum(numbers(row).isdisjoint(args.exclude) and not REPORT.match(row.get("title") or "") for row in rows) >= args.limit:
+            break
+    return rows
+
+
 def citing(run, args):
     """(line for the log, rows) of the works that cite the seeds: first those that cite most of them, then by citations a year, which count three times for those that build on a seed."""
-    def citers(name):
+    def citers(name, tries):
         works, start = [], 0
         while start is not None and start < CITATIONS:
             answer = fetch_json(run, "s2", f"/paper/{urllib.parse.quote(name)}/citations", {
-                "fields": "title,year,citationCount,isInfluential", "offset": start, "limit": min(1000, CITATIONS - start)}, needs="data")
+                "fields": "title,year,citationCount,isInfluential", "offset": start, "limit": min(1000, CITATIONS - start)}, tries=tries, needs="data")
             works += [{**link["citingPaper"], "builds_on": bool(link.get("isInfluential"))} for link in answer["data"] if link["citingPaper"].get("paperId")]
             start = answer.get("next")
         if start:
             run.warn(f"Semantic Scholar gives only {CITATIONS:,} of the works that cite {name}")
         return works
 
-    names, works, seeds, lost = s2_names(run, args), {}, collections.Counter(), []
-    for raw, name in names.items():
+    def known(name, tries):
         try:
-            found = citers(name) if name else None
+            return citers(name, tries)
         except Fail as problem:
             if not absent(problem):
                 raise
-            doi = name.removeprefix("DOI:").lower()
-            number = s2_by_title(run, [doi]).get(doi) if name.startswith("DOI:") else None
-            found = citers(number) if number else None
+        doi = name.removeprefix("DOI:").lower()
+        number = s2_by_title(run, [doi]).get(doi) if name.startswith("DOI:") else None
+        return citers(number, tries) if number else None
+
+    names, works, seeds, lost, failed = s2_names(run, args), {}, collections.Counter(), [], {}
+    busy = False
+    for raw, name in names.items():
+        try:
+            found = known(name, 1 if busy else 0) if name else None  # a busy server gets its long wait once, not for each seed
+        except Fail as problem:
+            failed[raw], busy = problem, True
+            continue
+        busy = False
         if found is None:
             lost.append(raw)
         for work in found or []:
             works[work["paperId"]] = {**work, "builds_on": work["builds_on"] or work["paperId"] in works and works[work["paperId"]]["builds_on"]}
-            seeds[work["paperId"]] += 1
+        seeds.update({work["paperId"] for work in found or []})  # one can stand on two pages
+    if failed and not works:
+        raise next(iter(failed.values()))
+    if failed:
+        run.warn(f"works that cite {' '.join(failed)} are missing, run it again later: {next(iter(failed.values()))}")
     if lost:
         run.warn(f"not in Semantic Scholar: {' '.join(lost)}")
     if len(lost) == len(names):
@@ -1225,10 +1256,9 @@ def citing(run, args):
 
     wanted = sorted((number for number, work in works.items()
                      if (args.since or 0) <= (work.get("year") or this_year) <= (args.until or math.inf) and any(all(word in key(work.get("title")) for word in way) for way in ways)), key=rank)
-    best = wanted[:S2_BATCH if args.exclude else args.limit]
-    rows = [s2_row(paper) for paper in (s2_batch(run, best, S2_FIELDS) if best else []) if paper]
+    rows = new_ones(run, args, wanted, lambda batch: [s2_row(paper) for paper in s2_batch(run, batch, S2_FIELDS) if paper], S2_BATCH if args.exclude else args.limit)
     tell(f"s2 citations: {len(works):,} works cite them, best {len(rows)} of {len(wanted):,} that fit")
-    return ("s2 citations", f"cite {' '.join(names)}{f', title: {args.title}' if args.title else ''}", len(wanted), len(rows)), rows
+    return ("s2 citations", f"cite {' '.join(raw for raw in names if raw not in failed)}{f', title: {args.title}' if args.title else ''}", len(wanted), len(rows)), rows
 
 
 def similar(run, args):
@@ -1260,12 +1290,14 @@ def similar(run, args):
     if empty := sum(not members for members in lists.values()):
         run.warn(f"{empty} of {len(citing)} citing works have no reference list in Semantic Scholar or Crossref")
     scores = openalex.cocited([{work, *members} for work, members in lists.items() if members], known)
-    order = sorted(scores, key=lambda work: (-scores[work][0], work))[:S2_BATCH]
-    answers = s2_batch(run, order, S2_FIELDS) if order else []
-    found = dict(zip(order, answers))
-    others = {record["DOI"].lower(): crossref_row(record)
-              for record in registered_works(run, [work for work in order if not found[work]], CROSSREF_FIELDS)}
-    rows = [s2_row(paper) if paper else others.get(work) or identify(work) for work, paper in found.items()]
+
+    def details(batch):
+        found = dict(zip(batch, s2_batch(run, batch, S2_FIELDS)))
+        others = {record["DOI"].lower(): crossref_row(record)
+                  for record in registered_works(run, [work for work in batch if not found[work]], CROSSREF_FIELDS)}
+        return [s2_row(paper) if paper else others.get(work) or identify(work) for work, paper in found.items()]
+
+    rows = new_ones(run, args, sorted(scores, key=lambda work: (-scores[work][0], work)), details)
     query = f"cited together with {' '.join(asked)}"
     tell(f"s2 citations: best {len(rows)} of {len(scores):,} read | {query}")
     deliver(run, args, [("s2 citations", query, len(scores), len(rows))], [("s2-citations", rows)], args.limit)
@@ -1622,6 +1654,9 @@ def search(run, args):
     if not args.query and set(names) - own.keys():
         raise Fail("give a query, or --own SOURCE=QUERY for each source")
     translate(args.query or "")  # a broken query stops here, not once for each source
+    stars = [token for token in TOKEN.findall(args.query or "") if "*" in token and '"' in together(token)]
+    if stars and {"arxiv", "s2"} & (set(names) - own.keys()):
+        run.warn(f"arXiv and Semantic Scholar ignore the star in {' '.join(stars)} and can miss most papers: write the forms with OR")
     added = [(Path(file).name, exported(file)) for file in args.add]
 
     def ask(name):
@@ -1726,8 +1761,7 @@ class Page(HTMLParser):
         self.lines, self.part, self.hidden, self.depth, self.mark = [], [], None, 0, ""
         self.feed(text)
         self.flush()
-        start = next((n for n, line in enumerate(self.lines) if line.startswith("# ")), -1)  # before it: page controls
-        self.lines = [re.sub(r"^#+ Abstract$", "## Abstract", line) for line in self.lines[start + 1:]]
+        self.lines = [re.sub(r"^#+ Abstract$", "## Abstract", line) for line in self.lines]
 
     def flush(self):
         if text := " ".join(raised("".join(self.part)).split()):
@@ -1775,7 +1809,10 @@ def web_lines(raw):
         text = raw.decode("cp1252", "replace")
     if b"\0" in raw[:1024] or len(re.findall("[\x80-\xff]", text)) > len(text) / 5:  # a picture or a Word file; Russian letters read as western ones
         raise Fail("no readable text", 403)  # so the user gets the address
-    return Page(text).lines if re.search(r"<(?:!doctype|html|head|body|title|h\d|p|div|br|pre)\b", text[:4096], re.I) else text_lines(text)
+    if not re.search(r"<(?:!doctype|html|head|body|title|h\d|p|div|br|pre)\b", text[:4096], re.I):
+        return text_lines(text)
+    lines = Page(text).lines
+    return [] if lines and lines[-1].startswith("# ") else lines  # nothing behind the title: a script would load the text
 
 
 PAGE = re.compile(r"\[page (\d+)\]")
@@ -1982,11 +2019,19 @@ def numbered(file):
 def kept(file, raw):
     """(a file with these bytes, is it new?). One with other bytes can be the user's: it stays, and the next number is taken."""
     for path in numbered(file):
-        with suppress(FileExistsError), open(path, "xb") as stream:
-            stream.write(raw)
-            return path, True
-        if path.read_bytes() == raw:
-            return path, False
+        try:
+            stream = open(path, "xb")  # never over a file that came in between
+        except FileExistsError:
+            if path.read_bytes() == raw:
+                return path, False
+            continue
+        try:
+            with stream:
+                stream.write(raw)
+        except BaseException:  # Ctrl-C too
+            path.unlink()
+            raise
+        return path, True
 
 
 def full_text(run, paper, folder, name, troubles):
@@ -2043,7 +2088,8 @@ def full_text(run, paper, folder, name, troubles):
         return lines
 
     def from_arxiv_page(number):
-        return Page(fetch(run, "arxiv_papers", f"/html/{number}").decode("utf-8", "replace")).lines
+        lines = Page(fetch(run, "arxiv_papers", f"/html/{number}").decode("utf-8", "replace")).lines
+        return lines[next((n for n, line in enumerate(lines, 1) if line.startswith("# ")), 0):]  # before the title: page controls
 
     def pdf_links():
         yield from paper["links"]
@@ -2137,6 +2183,17 @@ def add_core_texts(run, found):
                     one["paper"].setdefault("by_hand", link)
                 else:
                     one["troubles"].append(str(problem))
+
+
+def add_given_pages(run, found, folder):
+    """The page that the user named, when nothing else was found. Not earlier: most publishers refuse programs or show only a summary."""
+    for one in without_text(found):
+        raw, paper = one["raw"], one["paper"]
+        if re.match(r"https?://(?!(?:dx\.)?doi\.org/)", raw) and identify(raw).get("doi") and not (paper.get("abstract") or paper.get("working_paper")):
+            part = {"links": [raw], "page": raw, **{name: paper.get(name) for name in ("title", "authors")}}
+            route, lines = full_text(run, part, folder, one["name"], [])
+            if lines != []:
+                one.update(route=route, lines=lines, paper={**part, **paper})
 
 
 def add_working_papers(run, found):
@@ -2237,7 +2294,8 @@ def read(run, args):
                     f"{source} | {route or 'abstract only'} | {datetime.date.today()}"]
             text = head + lines
             file = folder / f"{name}.txt"
-            file.write_text("\n".join(text) + "\n", encoding="utf-8", errors="replace")
+            with openalex.whole_file(file) as stream:
+                stream.write("\n".join(text) + "\n")
             row.update(file=str(file), words=words or len(paper["abstract"].split()), sections="; ".join(
                 f"{at} {line.lstrip('# ')[:60]}" for at, line in enumerate(text, 1) if line.startswith("## ")))
         return row
@@ -2249,6 +2307,7 @@ def read(run, args):
     if secret("core"):  # without a key it refuses nearly always
         add_core_texts(run, pending)
     add_working_papers(run, pending)
+    add_given_pages(run, pending, folder)
     rows = [report(**one) if "lines" in one else one for one in found]
     openalex.write(run, args, rows)
     if failed := [row["input"] for row in rows if row["status"] not in ("full text", "web page", "PDF file")]:
@@ -2277,7 +2336,7 @@ def figures(text, continental=False):
     return {float(number.replace(",", "")): number for number in found if re.match(r"-?\.?\d", number)}
 
 
-MINUS = re.compile(r"(?<![\d%)\]\s])(\s*)\u2212\s+(?=\d)")  # PDF texts print "\u2212 0.11"; behind a number it is a minus between two
+MINUS = re.compile(r"(?<![\d%)\]\s])(\s*)\u2212\s+(?=\.?\d)")  # PDF texts print "\u2212 0.11"; behind a number it is a minus between two
 
 
 ONES = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen".split()
@@ -2356,7 +2415,11 @@ def quotes(run, args):
             verdict = "too short"
         else:
             verdict = "found" if first >= 0 else "missing"
-        there = {*figures(quote), *figures(quote, True), *figures(MINUS.sub(r"\1-", quote)), *figures(re.sub(r"(?<=\d), (?=\d{3}\b)", ",", quote)), *in_words(quote)}  # a PDF can give 11, 600
+        there = {*in_words(quote)}
+        for signed in (quote, MINUS.sub(r"\1-", quote)):
+            # a PDF can give 11, 600; but 100, 200 and 300 is a list
+            for form in (signed, re.sub(r"\d(?:, \d{3}\b)+(?!, \d{3}\b|,? (?:and|or|&) \d{3}\b(?!, \d{3}\b))", lambda match: match[0].replace(" ", ""), signed)):
+                there |= {*figures(form), *figures(form, True)}
         claim = re.sub(r"(?<![\d.,])\d+\([a-zA-Z]\)", "", entry.get("claim") or "")  # 401(k) is a name
         other = min(([number for value, number in figures(claim, way).items() if value not in there] for way in (True, False)), key=len)
         if verdict == "found" and other:
@@ -2713,8 +2776,8 @@ def facts(record):
     full = re.sub(r"(?:\s+|(?<=[a-z]{3}))[*\u2020\u2021]+$", "", main)  # of a footnote
     full = f"{full}: {extra}" if extra and key(extra) not in key(full) else full
     mark, title = split_mark(full)
-    if extra and ":" in main:
-        title = split_mark(main)[1]  # nobody cites a third level
+    if extra and ":" in (short := split_mark(main)[1]):
+        title = short  # nobody cites a third level
     within = record.get("container-title")
     return {"title": title, "mark": mark, "full": full, "names": names,
             "years": sorted(int(year) for year in years if year), "volume": first_number(record.get("volume")),
@@ -2909,7 +2972,7 @@ def book(run, entry):
             if key(title.split(":")[0]) == key(main) and has_name(" ".join(names[:1]), author):
                 year = int(cited[0]) if cited and int(cited[0]) in (one.get("publish_year") or []) else one.get("first_publish_year")
                 found.append({"title": title if ":" in title or not more else part, "type": "book", "issued": {"date-parts": [[year]]},
-                              "author": [{"family": given_first(name).split()[-1]} for name in names], "main_only": bool(more) and ":" not in title})
+                              "author": [{"family": given_first(name).split()[-1]} for name in names if name.strip()], "main_only": bool(more) and ":" not in title})
         if found:
             break
     return min(found, key=lambda record: (len(compare(entry, facts(record))), record["main_only"]), default=None)
@@ -3446,7 +3509,7 @@ def in_apa(row):
 
     def people(role, family_first=True):
         names = []
-        for name in [name for name in row.get(role, []) if name.get("literal") != "?"]:
+        for name in row[role]:
             family, given = name.get("family"), initials_of(name.get("given", ""))
             order = [family, given, name.get("suffix")] if family_first else [" ".join(filter(None, [given, family])), name.get("suffix")]
             names.append(name.get("literal") or ", ".join(filter(None, order)))
@@ -3459,9 +3522,10 @@ def in_apa(row):
     def sentence(text):
         return text if re.search(r"[.?!][\"'\u201d\u2019]?$", text) else text + "."
 
+    row = {**row, **{role: [name for name in row.get(role, []) if name.get("literal") != "?"] for role in ("author", "editor")}}
     kind, title, within, doi = row["type"], row.get("title", "").rstrip(" ."), row.get("container-title", ""), bare_doi(row.get("DOI"))
-    eds = "(Ed.)" if len(row.get("editor", [])) == 1 else "(Eds.)"
-    lead = people("author") or kind == "book" and row.get("editor") and f"{people('editor')} {eds}"
+    eds = "(Ed.)" if len(row["editor"]) == 1 else "(Eds.)"
+    lead = people("author") or kind == "book" and row["editor"] and f"{people('editor')} {eds}"
     year = f"({year_in(row.get('issued')) or 'n.d.'})."
     more = [f"Version {re.sub(r'^v(?=[0-9])', '', str(row['version']))}" if row.get("version") else "", f"No. {row['number']}" if row.get("number") else ""]
     title += "".join(f" ({part})" for part in more if part) + {"dataset": " [Data set]", "software": " [Computer software]", "thesis": f" [{row.get('genre')}]"}.get(kind, "")
@@ -3474,7 +3538,7 @@ def in_apa(row):
         issue = f"({row['issue']})" if row.get("issue") else ""
         place = [", ".join(filter(None, [within, f"{row.get('volume', '')}{issue}", pages]))]
     elif kind in ("chapter", "paper-conference") and within:
-        editors = f"{people('editor', False)} {eds}, " if row.get("editor") else ""
+        editors = f"{people('editor', False)} {eds}, " if row["editor"] else ""
         sign = "pp." if "\u2013" in pages else "p."
         place = [f"In {editors}{within}" + (f" ({sign} {pages})" if pages and not pages.startswith("Article") else ""), publisher]
     else:
@@ -3716,7 +3780,7 @@ def needs(record):
 def given_names(names):
     """[(family name, [given names or initials], is there an accent?)]"""
     for name in re.split(r"\s+and\s+", joined_names(names).strip()):
-        *given, family = given_first(name).split() or [""]
+        *given, family = given_first(plain_entry("", [("author", name)])["author"]).split() or [""]  # {\v S}tefan is one name
         parts = [list(part) if part.isupper() and len(part) < 4 else [part] for part in re.split(r"[\s.-]+", " ".join(given))]  # AB is A. B.
         yield key(family), [key(part) for group in parts for part in group if key(part)], bool(re.search(r"[^\W\d_a-zA-Z]|\\", name))
 

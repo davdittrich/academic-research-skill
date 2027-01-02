@@ -43,6 +43,7 @@ papers search '(payment OR reward) AND "blood donation"' --own meaning="does pay
 - A phrase needs a word: `"5:2 diet"` has 71 hits in PubMed, `"5:2"` has 187,242, because every ratio matches.
 - A common word finds other topics: `fasting` also finds "fasting glucose". Write the phrase.
 - OpenAIRE takes four operators (AND, OR, NOT) in a query. The script divides a longer one into parts that together find the same, and joins the rows. More than five parts joined with AND cannot be divided.
+- arXiv and Semantic Scholar ignore a star in a phrase or in a word with a hyphen: both find nothing for `self-supervis*`. Write `(self-supervised OR self-supervision)`.
 - PubMed reports phrases that it does not know; the script passes this on as `pubmed ignored`. The rest of the query still ran, so the result is broader or narrower than you meant. Change the phrase.
 - OpenAlex finds word forms by itself (`trust` finds `trusting`). PubMed, Europe PMC and ERIC do not: write the forms with OR.
 - For work in another language, run a query of its own in that language. EconBiz, CORE and OpenAIRE hold much German work.
@@ -91,7 +92,7 @@ Not used: the search of MPRA and of EconPapers (`robots.txt` closes both to prog
 
 - Headings are marked with `##`, parts of a section with `###`. PMC and web pages name their headings. In a PDF or a text from CORE the script looks for the usual names and for numbers that run 1, 2, 3. The list can lack a section: search the file when methods or results are not in it.
 - The column `data` lists the addresses of data and code in the text (OSF, GitHub, GitLab, Zenodo, Harvard Dataverse, openICPSR, Figshare, Dryad, Mendeley Data, Code Ocean). One of them can belong to another work: look at the place. `papers check` finds data sets that carry the title of the paper.
-- A web page has the status `web page`, not `full text`: it can be a summary.
+- A web page has the status `web page`, not `full text`: it can be a summary. An address that holds a DOI is itself read only when nothing else is found: no text, no abstract, no working paper.
 - It replaces no PDF, and no text of another input: a new one gets the next number, such as `_2`. Take the name from the column `file`.
 - `[page 7]` stands where page 7 of the PDF starts. Headers, footers and page numbers that repeat are left out, so a sentence that runs over the page stays whole. `papers quotes` gives the page of each quote, or the section where a text has no pages. It counts the pages of the file: the printed number can differ. The parts around an ellipsis must stand within one to two pages.
 

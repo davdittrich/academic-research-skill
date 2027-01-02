@@ -515,6 +515,7 @@ class OpenAlexTest(unittest.TestCase):
         self.run_cli("expected", "--about", "kelp|trust", "--since", "2024", "--log", str(log))
         self.run_cli("list", "works", "--log", str(log), "--limit", "3")
         self.run_cli("oql", "get works", "--log", str(log), "--limit", "3")
+        self.assertIn(f"| openalex list | `list works --log {log} --limit 3` |  | 25000 | 3 |", log.read_text(encoding="utf-8"))  # the answer named no query
         self.run_cli("get", "W7", "--log", str(log))  # no search
         text = log.read_text(encoding="utf-8")
         self.assertEqual(text.count("| UTC |"), 1)
@@ -532,6 +533,10 @@ class OpenAlexTest(unittest.TestCase):
         with self.assertRaises(openalex.Fail) as caught:
             openalex.call(openalex.Run(), "/works", {"filter": "doi:1"})
         self.assertEqual(str(caught.exception), "HTTP 429: too little of the OpenAlex budget of the day is left. Resets at 07:14 UTC")
+        self.server.failures = [(429, {"message": "No budget", "reason": "daily_budget"}, {})]
+        with self.assertRaises(openalex.Fail) as caught:
+            openalex.call(openalex.Run(), "/works", {"filter": "doi:2"})
+        self.assertTrue(caught.exception.spent())
 
     def test_a_cut_answer(self):
         packed = openalex.gzip.compress(b'{"results": []}' * 50)
@@ -560,6 +565,12 @@ class OpenAlexTest(unittest.TestCase):
                 openalex.write(openalex.Run(), args, rows())
         self.run_cli("get", "W999999999", "--out", str(old))
         self.assertEqual((old.read_text(), os.listdir(folder.name)), ("mine", ["old.csv"]))
+        with mock.patch.object(openalex.os, "access", return_value=False):  # a folder that takes no second file
+            with self.assertRaises(KeyboardInterrupt):
+                openalex.write(openalex.Run(), args, rows())
+            self.assertEqual(old.read_text(), "mine")
+            openalex.write(openalex.Run(), args, [{"id": "W1"}])
+            self.assertEqual(old.read_text(), "id\nW1\n")
         link, target = Path(folder.name, "link.csv"), Path(folder.name, "old.csv")
         link.symlink_to(target)
         openalex.write(openalex.Run(), openalex.arguments(["get", "W1", "--out", str(link)]), [{"id": "W1"}])

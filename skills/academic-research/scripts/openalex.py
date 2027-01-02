@@ -20,12 +20,14 @@ import errno
 import gzip
 import hashlib
 import http.client
+import io
 import itertools
 import json
 import math
 import os
 import random
 import re
+import shlex
 import shutil
 import sys
 import time
@@ -156,9 +158,15 @@ def whole_file(file, binary=False):
     """A stream that takes the place of the file at the end: a failure, Ctrl-C, another run or a full disk never leaves half a file."""
     how = {} if binary else {"encoding": "utf-8", "errors": "replace", "newline": ""}  # an answer can hold half of a character
     file, mode = Path(file), "wb" if binary else "w"
-    if file.exists() and not (file.is_file() and os.access(file.resolve().parent, os.W_OK)):
-        with open(file, mode, **how) as stream:  # a device, a pipe, or a folder that takes no second file
+    if file.exists() and not file.is_file():  # a device or a pipe
+        with open(file, mode, **how) as stream:
             yield stream
+        return
+    if file.exists() and not os.access(file.resolve().parent, os.W_OK):  # no second file there: the old text stays until the new one is complete
+        with open(file, mode.replace("w", "a"), **how) as stream:
+            yield (text := io.BytesIO() if binary else io.StringIO(newline=""))
+            stream.truncate(0)
+            stream.write(text.getvalue())
         return
     file = file.resolve()  # a link stays a link
     part = file.with_name(f"{file.name}.{random.getrandbits(48):x}.part")
@@ -246,8 +254,9 @@ def call(run, path, params=None, body=None):
                     raw = gzip.decompress(raw)
             message, reason = explain(raw)
             spent = reason in ("daily_budget", "insufficient_credits", "not_enough_credits")
-            if resets := spent and re.search(r"Resets at [^.]*", message):  # the message of the server names prices and a shop
-                message = f"too little of the OpenAlex budget of the day is left. {resets[0]}"
+            if spent:  # the message of the server names prices and a shop
+                resets = re.search(r"Resets at [^.]*", message)
+                message = f"too little of the OpenAlex budget of the day is left. {resets[0] if resets else message}"
             retry = error.code == 429 and not spent or error.code >= 500 and reason != "query_timeout"
             problem = Fail(f"HTTP {error.code}: {message}", error.code)
             after = error.headers.get("Retry-After") or ""  # seconds, or a date
@@ -382,7 +391,7 @@ def name(record, *path):
 def abstract(index):
     words = sorted((at, word) for word, places in (index or {}).items() for at in places)
     text = " ".join(word for _, word in words)
-    return "" if re.search(r"Published in volume \d+, issue \d", text) else text  # a note of the AEA journals
+    return "" if re.search(r"Published in volume \d+, issue \d[^.]*\.?$", text) else text  # a note of the AEA journals
 
 
 def compact_work(work, with_abstract=False):
@@ -492,8 +501,9 @@ def locate(raw):
 
 
 def given_ids(args):
-    """The identifiers of the command or of stdin, each once."""
-    return list(dict.fromkeys(sys.stdin.read().split() if args.ids == ["-"] else args.ids))
+    """The identifiers of the command or of stdin, each once. They replace the `-`, because stdin can be read only once."""
+    args.ids = list(dict.fromkeys(sys.stdin.read().split() if args.ids == ["-"] else args.ids))
+    return args.ids
 
 
 def read_ids(args):
@@ -955,8 +965,9 @@ def main(argv=None):
     try:
         check_targets(args)
         args.run(run, args)
-        if args.log and run.oql:
-            log(args, [(f"openalex {args.command}", run.oql, run.total, run.rows)])
+        query = run.oql or args.command == "list" and shlex.join(argv or sys.argv[1:])  # an answer can lack its query
+        if args.log and query:
+            log(args, [(f"openalex {args.command}", query, run.total, run.rows)])
     except (Fail, OSError) as problem:  # OSError: a file named by the user
         run.report()
         print(f"ERROR after {run.rows:,} rows: {problem}", file=sys.stderr)
