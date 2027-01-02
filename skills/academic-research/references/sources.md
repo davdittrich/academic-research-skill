@@ -45,6 +45,7 @@ papers search '(payment OR reward) AND "blood donation"' --own meaning="does pay
 - OpenAIRE takes four operators (AND, OR, NOT) in a query. The script divides a longer one into parts that together find the same, and joins the rows. More than five parts joined with AND cannot be divided.
 - PubMed reports phrases that it does not know; the script passes this on as `pubmed ignored`. The rest of the query still ran, so the result is broader or narrower than you meant. Change the phrase.
 - OpenAlex finds word forms by itself (`trust` finds `trusting`). PubMed, Europe PMC and ERIC do not: write the forms with OR.
+- For work in another language, run a query of its own in that language. EconBiz, CORE and OpenAIRE hold much German work.
 - `trials` finds word forms by itself, and nothing for a part of a word: `incentive` also finds `incentives`, `incentiv*` finds none. `type` gives the state of the trial and whether it has results. `--since` and `--until` mean its start. Leave the NCT numbers out of `papers check`, `read` and `cite`: a trial is cited by the address in `oa_url`.
 - Crossref has no AND, OR and NOT. It ranks by the words of the query, so the hits it reports are in the millions and only the first rows count. A part after NOT is left out.
 - OpenAIRE, Europe PMC, INSPIRE and Semantic Scholar rows come in order of citations, so new papers come late. Use `--since` for them.
@@ -63,7 +64,7 @@ papers search '(payment OR reward) AND "blood donation"' --own meaning="does pay
 | `important` | PageRank in the network two steps around the seeds: works cited by much cited works | What the field rests on. Old papers lead, some from beside the topic |
 | `recent` | The same, only the last three years | |
 | `reviews` | Works that cite many papers of this network | Reviews, but also theses and books |
-| `authors`, `journals`, `institutions` | Their number of papers in the network; `weight` is the sum of PageRank over these | Who writes much on it. One famous paper gives a high `weight`. The `id` works in `oa list works --filter author.id:A…` |
+| `authors`, `journals`, `institutions` | Their number of papers in the network; `weight` is the sum of PageRank over these | Who writes much on it. One famous paper gives a high `weight`. The `id` works in `oa list works --filter authorships.author.id:A…` |
 
 Take 3 to 20 seeds from one topic: seeds from two topics give a network of both. A seed with more than 10,000 citations is not followed to the works that cite it; a warning says so. `--title` looks in titles only. At most 100 rows, 500 for `citing`. New papers without a Crossref DOI are missing. If the service does not answer, use `papers similar` or `oa snowball`.
 
@@ -89,6 +90,8 @@ Not used: the search of MPRA and of EconPapers (`robots.txt` closes both to prog
 ## What `papers read` writes
 
 - Headings are marked with `##`, parts of a section with `###`. PMC and web pages name their headings. In a PDF or a text from CORE the script looks for the usual names and for numbers that run 1, 2, 3. The list can lack a section: search the file when methods or results are not in it.
+- The column `data` lists the addresses of data and code in the text (OSF, GitHub, GitLab, Zenodo, Harvard Dataverse, openICPSR, Figshare, Dryad, Mendeley Data, Code Ocean). One of them can belong to another work: look at the place. `papers check` finds data sets that carry the title of the paper.
+- A web page has the status `web page`, not `full text`: it can be a summary.
 - `[page 7]` stands where page 7 of the PDF starts. Headers, footers and page numbers that repeat are left out, so a sentence that runs over the page stays whole. `papers quotes` gives the page of each quote, or the section where a text has no pages. It counts the pages of the file: the printed number can differ.
 
 ## What `papers check` catches
@@ -150,14 +153,14 @@ It does not ask whether a reference is right: that is `papers check`.
 | `data` | The public data set or program in OpenAIRE that carries the title of the paper and shares an author |
 
 - An empty column proves nothing: the paper can still have an article, a replication or data.
-- The result in FLoRA is a short label, and can concern one of several studies in the paper. Read the replication before you write that a finding failed.
+- The result in FLoRA is a short label, and can concern one of several studies in the paper. Read the replication before you write that a finding failed. FLoRA lacks many, such as those of the Social Science Reproduction Platform: also search for the title of the paper, and for the works that cite it with `--title 'replic OR reprod'`.
 - Cite the article, not the working paper, only after you have read the article: the results can differ.
 - For an article without an open copy, `papers read` names a working paper with the same title and first author in `note`. Read it with the command given there. SSRN refuses programs: the user opens that one. Cite the version that you read.
 
 ## Limits
 
 - Semantic Scholar refuses many requests in a row, also with a key and below its limit. The script tries for about a minute. After a failure repeat the command: the answers it already has are saved.
-- Crossref answers one request at a time, and a search takes it 5 to 10 seconds. The script asks OpenAlex for titles first ($0.001 for up to 25). When the OpenAlex budget is used up, `papers check`, `papers read` and `papers map` still work, but slowly.
+- Crossref answers one request at a time, and a search takes it 5 to 10 seconds. The script asks OpenAlex for titles first ($0.001 for up to 25). When the OpenAlex budget is used up, `papers check`, `papers read` and `papers map` still work, but slowly. For up to 300 papers the script then looks up each one alone, which is free.
 - PubMed: 3 requests a second. arXiv: one request in 3 seconds, which answers for 50 papers. Crossref and Semantic Scholar: one request a second, for all your programs together. CORE: 10 a minute. Crossref records of single DOIs: four a second. The script waits by itself, also when several commands run at the same time.
 - CORE holds the text of many papers, but `core.ac.uk` lets only people open the files. `papers read` takes the text, and names the address when there is none.
 - Who publishes results that come from Semantic Scholar, OpenAIRE or FLoRA must name them as sources; their licences ask for that. The search log shows which source gave what.

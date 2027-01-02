@@ -32,6 +32,10 @@ papers rank for.csv against.csv --limit 20 --columns id,title,year,abstract
 
 Then steps 5, 6 and 9 of the [review](../SKILL.md#review-the-literature) for the papers that test the claim, and the balance below. Lead with the answer in two sentences. Keep a quick answer under 500 words, and say that it is no review.
 
+## Where does a claim come from?
+
+For a number or a rule that everybody repeats. Search for `CLAIM AND (myth OR origin OR misquoted)`, and read how later papers trace it. Follow the citations back to the first source, and open that one: `papers read ADDRESS` also takes a web page, such as an old book on the site of a library. Quote what it says and what it measured, on whom. Then look for papers that repeated it (`papers network ID --show citing --title 'replic OR reprod'`), and for a newer summary of them. Say which sources you saw only through another one. Write the corrected sentence last.
+
 ## Show the balance
 
 All rows of one balance have the same sentence in `tested`. `claim` holds what each paper found, not that sentence.

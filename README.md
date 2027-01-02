@@ -96,7 +96,8 @@ python3 scripts/openalex.py list authors --search "Jennifer Doudna" --limit 5
 | Know what reviewers expect | `oa expected` | The works that recent papers on your topic cite and your draft lacks, with the number of papers that cite each. A close paper that shares your references can be listed with 0 |
 | Look around | `papers network` | Later work, the papers a field rests on, reviews, and the leading authors, journals and institutions |
 | Connect | `papers path`, `papers map` | How two papers are linked, or a picture of many as one web page. The map also names works that several of your papers cite and you do not have, retracted works they cite, and papers that share authors |
-| Read | `papers read` | The open full text as plain text, with the line number of each section |
+| Find reviewers | `papers network --show authors`, `oa get`, `oa list` | Who works on the topic of a manuscript, where, and with whom they write |
+| Read | `papers read` | The open full text or a web page as plain text, with the line number of each section and the addresses of data and code |
 | Check references | `papers check` | Wrong, missing, repeated and retracted references, and also known replications, published versions of working papers, and public data. It reads BibTeX, RIS and CSV files, for example from Zotero, and plain lists with one reference in each line |
 | Check claims | `papers quotes` | Whether each quote, and each number in its claim, is in the paper, and on which PDF page or in which section. With it the agent compares a whole draft with the papers it cites, sentence by sentence |
 | Weigh a claim | the agent, with the commands above | The studies for and against one claim, with their methods and sizes, and the likely reason why they differ |

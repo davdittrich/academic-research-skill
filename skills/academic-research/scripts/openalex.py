@@ -40,6 +40,7 @@ from pathlib import Path
 
 API = "https://api.openalex.org"
 PAGE = 100  # the documented maximum for lists
+ALONE = 300  # works that are asked one by one, for free, when the budget of the day is used up
 GROUPS = 200  # the maximum for one page of groups
 DEEP = 10_000  # page= and sample= both stop here
 TRIES = 6
@@ -66,6 +67,10 @@ class Fail(Exception):
     def __init__(self, message, code=None):
         super().__init__(message)
         self.code = code
+
+    def spent(self):
+        """Is the budget of the day used up? Lookups of single works stay free."""
+        return self.code == 429 and "OpenAlex budget" in str(self)
 
 
 class Run:
@@ -494,7 +499,7 @@ def resolve(run, entity, wanted, select):
         try:
             return call(run, "/works", {"filter": chosen, "per_page": PAGE, **extra})["results"]
         except Fail as problem:
-            if problem.code != 400:
+            if problem.code != 400 and not (problem.spent() and len(wanted) <= ALONE):
                 raise
             return []  # one malformed ID refuses the batch; the single lookups below sort it out
 

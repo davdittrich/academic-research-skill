@@ -140,7 +140,7 @@ class Redirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(request, stream, code, message, headers, target)
 
 
-opener = urllib.request.build_opener(Redirect)
+opener = urllib.request.build_opener(Redirect, urllib.request.HTTPCookieProcessor())  # a repository can send each visitor without its cookie back to the same address
 
 
 def turn(host, gap):
@@ -443,7 +443,7 @@ def translate(query, term=str, negation="NOT"):
         elif token in ("AND", "OR", negation):
             levels[-1].add(token == "OR")
         if len(levels[-1]) > 1:
-            raise Fail("AND beside OR needs brackets, as in (a OR b) AND c: the sources read it differently. Words side by side mean AND")
+            raise Fail("AND beside OR needs brackets, as in (a OR b) AND c: the sources read it differently. Words side by side mean AND; a phrase needs quotes")
     return re.sub(r"\( | \)", lambda m: m[0].strip(), " ".join(out))
 
 
@@ -747,6 +747,8 @@ def from_core(run, query, own, since, until, limit):
             break
         answer = core(run, asked, min(CORE_PAGE, limit - start), offset=start, exclude="fullText")
         total = answer["totalHits"]
+        if not start and min(total, limit) > 3 * CORE_PAGE:
+            tell(f"core answers 10 times a minute: about {min(total, limit) // CORE_PAGE * 6} s. If the command is stopped, run it again: it goes on from the saved answers.")
         rows += map(core_row, answer["results"])
     return asked, total, rows
 
@@ -792,7 +794,7 @@ def from_meaning(run, query, own, since, until, limit):
     return own, len(rows), rows[:limit]
 
 
-CROSSREF_FIELDS = "DOI,title,subtitle,author,issued,container-title,type,is-referenced-by-count,abstract"
+CROSSREF_FIELDS = "DOI,title,subtitle,author,issued,event,container-title,type,is-referenced-by-count,abstract"
 
 
 def from_crossref(run, query, own, since, until, limit):
@@ -934,28 +936,26 @@ def joined(members):
 
 def details(run, rows):
     """Looked-up records for what the found ones lack: OpenAlex ID, citations, abstract."""
-    jobs = []
     unknown = [row for row in rows if not re.fullmatch(r"W\d+", row["id"])]
-    for kind, values in (("doi", [row["doi"] for row in unknown if row["doi"] and not re.search(r"[,|]", row["doi"])]),
-                         ("pmid", [row["pmid"] for row in unknown if row["pmid"] and not row["doi"]])):
-        jobs += [("openalex", f"{kind}:{'|'.join(batch)}", len(batch)) for batch in openalex.chunks(values, openalex.PAGE)]
+    wanted = {"doi": [row["doi"] for row in unknown if row["doi"] and not re.search(r"[,|]", row["doi"])],
+              "pmid": [row["pmid"] for row in unknown if row["pmid"] and not row["doi"]]}
     bare = [f"(EXT_ID:{row['pmid']} AND SRC:MED)" if row["pmid"] else f'DOI:"{row["doi"]}"'
             for row in rows if not row["abstract"] and (row["pmid"] or row["doi"]) and "europepmc" not in row["found_in"]]
-    jobs += [("europepmc", " OR ".join(batch), len(batch) * 2) for batch in openalex.chunks(bare, BATCH)]
 
-    def look(job):
-        service, query, size = job
+    def abstracts(batch):
         try:
-            if service == "openalex":
-                answer = openalex.call(run, "/works", {"filter": query, "per_page": size, "select": ROW_FIELDS})
-                return [openalex_row(work) for work in answer["results"]]
-            return [europepmc_row(record) for record in europepmc(run, query, size)["resultList"]["result"]]
+            return [europepmc_row(record) for record in europepmc(run, " OR ".join(batch), len(batch) * 2)["resultList"]["result"]]
         except Fail as problem:
-            run.warn(f"some rows lack {'OpenAlex ID, citations or abstract' if service == 'openalex' else 'an abstract'}: {problem}")
+            run.warn(f"some rows lack an abstract: {problem}")
             return []
 
+    problems = []
     with ThreadPoolExecutor(4) as workers:
-        return [(None, part) for part in workers.map(look, jobs)]
+        parts = workers.map(abstracts, openalex.chunks(bare, BATCH))
+        rows = list(map(openalex_row, known_works(run, wanted, ROW_FIELDS, problems)))
+        if problems:
+            run.warn(f"some rows lack OpenAlex ID, citations or abstract: {problems[0]}")
+        return [(None, part) for part in (rows, *parts)]
 
 
 def source_of(file):
@@ -1042,6 +1042,40 @@ def screened(run, args):
     return papers, marks, marked
 
 
+def known_works(run, wanted, select, problems=None):
+    """The OpenAlex records of {"openalex", "doi" or "pmid": identifiers}, in any order; what it does not know is left out.
+
+    A request for 100 works has a price, one for a single work has none. So without budget a few works are asked one by one.
+    A failure ends it, or goes to the list `problems` when the caller can use a part.
+    """
+    few = sum(map(len, wanted.values())) <= openalex.ALONE
+
+    def look(job):
+        kind, batch = job
+        try:
+            return openalex.call(run, "/works", {"filter": f"{kind}:{'|'.join(batch)}", "per_page": openalex.PAGE, "select": select})["results"], []
+        except Fail as problem:
+            if problem.spent() and few:
+                return [], [value if kind == "openalex" else f"{kind}:{value}" for value in batch]
+            if problems is None:
+                raise
+            problems.append(problem)
+            return [], []
+
+    def alone(name):
+        try:
+            return openalex.call(run, "/works/" + urllib.parse.quote(name, safe=":/"), {"select": select})
+        except Fail as problem:
+            if problem.code not in (400, 404):
+                if problems is None:
+                    raise
+                problems.append(problem)
+
+    with openalex.pool() as workers:
+        parts = list(workers.map(look, [(kind, batch) for kind, values in wanted.items() for batch in openalex.chunks(values, openalex.PAGE)]))
+        return [work for works, _ in parts for work in works] + list(filter(None, workers.map(alone, [name for _, names in parts for name in names])))
+
+
 def cited_works(run, papers):
     """{position in `papers`: OpenAlex record with the works it cites and its authors}, for the papers that OpenAlex knows."""
     place, wanted = {}, collections.defaultdict(list)
@@ -1051,15 +1085,8 @@ def cited_works(run, papers):
         if kind:
             place[kind, ids[kind].lower()] = n
             wanted[kind].append(ids[kind])
-    asked = [f"{kind}:{'|'.join(batch)}" for kind, values in wanted.items() for batch in openalex.chunks(values, openalex.PAGE)]
-
-    def look(query):
-        return openalex.call(run, "/works", {"filter": query, "per_page": openalex.PAGE, "select": "id,ids,doi,referenced_works,authorships"})["results"]
-
-    with openalex.pool() as workers:
-        works = [work for part in workers.map(look, asked) for work in part]
     known = {}
-    for work in works:
+    for work in known_works(run, wanted, "id,ids,doi,referenced_works,authorships"):
         for name in (("openalex", openalex.short(work["id"]).lower()), ("doi", bare_doi(work["doi"])),
                      ("pmid", (work["ids"].get("pmid") or "").rpartition("/")[2])):
             if name in place:
@@ -1216,7 +1243,7 @@ def citing(run, args):
         run.warn(f"not in Semantic Scholar: {' '.join(lost)}")
     if len(lost) == len(names):
         raise Fail("Semantic Scholar knows no seed")
-    this_year, words = datetime.date.today().year, [key(word) for word in (args.title or "").split()]
+    this_year, ways = datetime.date.today().year, [[key(word) for word in way.split()] for way in (args.title or "").split(" OR ")]
 
     def rank(number):
         work = works[number]
@@ -1224,7 +1251,7 @@ def citing(run, args):
         return -seeds[number], -a_year * (3 if work["builds_on"] else 1)
 
     wanted = sorted((number for number, work in works.items()
-                     if (args.since or 0) <= (work.get("year") or this_year) <= (args.until or math.inf) and all(word in key(work.get("title")) for word in words)), key=rank)
+                     if (args.since or 0) <= (work.get("year") or this_year) <= (args.until or math.inf) and any(all(word in key(work.get("title")) for word in way) for way in ways)), key=rank)
     best = wanted[:S2_BATCH if args.exclude else args.limit]
     rows = [s2_row(paper) for paper in (s2_batch(run, best, S2_FIELDS) if best else []) if paper]
     tell(f"s2 citations: {len(works):,} works cite them, best {len(rows)} of {len(wanted):,} that fit")
@@ -1320,6 +1347,8 @@ def network(run, args):
         try:
             line, rows = citing(run, args)
         except Fail as problem:
+            if " OR " in (args.title or ""):  # Inciteful cannot take it
+                raise
             run.warn(f"{problem}. Inciteful stands in with works near the seeds: not all of these cite them, and {VIEW} are the most")
         else:
             return deliver(run, args, [line], [("s2-citations", rows)], args.limit)
@@ -1327,6 +1356,8 @@ def network(run, args):
     filters = {name: value for name, value in (("year_from", args.since), ("year_to", args.until), ("title_all", (args.title or "").split())) if value}
     if filters and args.show in ("similar", "cited"):
         raise Fail(f"--show {args.show} takes no --since, --until and --title")
+    if " OR " in (args.title or ""):
+        raise Fail("Inciteful takes no OR in --title; only --show citing does")
     if people_view and (args.exclude or args.known or args.log):
         raise Fail(f"--exclude, --known and --log are for papers, not for --show {args.show}")
     seeds = [seed(raw) for raw in openalex.given_ids(args)]
@@ -1464,8 +1495,7 @@ def named_works(run, works, in_openalex):
         if not in_openalex:
             return {record["DOI"].lower(): (record["DOI"].lower(), untagged(first(record.get("title"))))
                     for record in registered_works(run, list(works), "DOI,title", "some titles are missing")}
-        found = openalex.call(run, "/works", {"filter": f"openalex:{'|'.join(map(openalex.short, works))}", "per_page": openalex.PAGE,
-                                              "select": "id,doi,display_name"})["results"]
+        found = known_works(run, {"openalex": list(map(openalex.short, works))}, "id,doi,display_name")
         return {work["id"]: (bare_doi(work["doi"]) or openalex.short(work["id"]), untagged(work["display_name"])) for work in found}
     except Fail as problem:
         run.warn(f"some titles are missing: {problem}")
@@ -1731,6 +1761,8 @@ class Page(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
+        if tag == "body" and self.hidden == "head":  # its end tag can be left out
+            self.hidden = None
         if self.hidden:
             self.depth += tag == self.hidden
         elif tag in self.HIDDEN or "ltx_bibliography" in (attrs.get("class") or ""):
@@ -1757,7 +1789,24 @@ class Page(HTMLParser):
             self.part.append(data)
 
 
+def web_lines(raw):
+    """Lines of a web page or a plain text, from bytes in any encoding."""
+    named = re.search(rb"<(?:meta|\?xml)[^>]*(?:charset|encoding)\s*=\s*[\"']?([\w-]+)", raw[:4096], re.I)
+    for encoding in ("utf-8", named[1].decode() if named else "cp1252"):  # many pages name another encoding than they use
+        with suppress(UnicodeDecodeError, LookupError):
+            text = raw.decode(encoding)
+            break
+    else:
+        text = raw.decode("cp1252", "replace")
+    if b"\0" in raw[:1024] or len(re.findall("[\x80-\xff]", text)) > len(text) / 5:  # a picture or a Word file; Russian letters read as western ones
+        raise Fail("no readable text", 403)  # so the user gets the address
+    return Page(text).lines if re.search(r"<(?:!doctype|html|head|body|title|h\d|p|div|br|pre)\b", text[:4096], re.I) else text_lines(text)
+
+
 PAGE = re.compile(r"\[page (\d+)\]")
+DATA = re.compile(r"\b(?:osf\.io/(?!preprints|about|login)[a-z0-9]{5}\b(?:/?\?view_only=\w+)?|git(?:hub|lab)\.com/[\w.-]+/[\w.-]*\w"
+                  r"|zenodo\.org/records?/\d+|openicpsr\.org/openicpsr/project/\d+|figshare\.com/articles/[\w/.-]*\d|data\.mendeley\.com/datasets/\w+|codeocean\.com/capsule/\w+"
+                  r"|10\.(?:5281/zenodo\.\d+|7910/DVN/\w{6}|3886/\w+|6084/m9\.figshare\.[\w.]*\w|5061/dryad\.\w+|17632/\w+|24433/CO\.\w+))", re.I)  # where papers keep data and code
 SECTION = re.compile(
     r"abstract|(?:general )?introduction|(?:materials? and |data and )?methods?|methodology|"
     r"(?:main |empirical |experimental )?results(?: and (?:discussion|analysis))?|(?:general )?discussion(?: and conclusions?)?|"
@@ -1978,7 +2027,10 @@ def full_text(run, paper, folder, name, troubles):
             return core_text(run, link, paper)
         raw = fetch(run, link, tries=2, timeout=20)  # one of many hosts; a slow one must not hold the rest
         if b"%PDF" not in raw[:1024]:
-            return []  # a landing page
+            if link != paper.get("page"):
+                return []  # a landing page
+            paper["web"] = True
+            return web_lines(raw)
         file = folder / (f"{name}_2.pdf" if paper.get("scan") else f"{name}.pdf")  # the user may have to read the scan
         file.write_bytes(raw)
         lines = pdf_lines(file)
@@ -2125,7 +2177,7 @@ def read(run, args):
 
     def get(raw):
         """What `report` needs, or a finished row."""
-        row = {"input": raw, "status": "not an identifier", "route": "", "words": 0, "file": "", "sections": "", "link": "",
+        row = {"input": raw, "status": "not an identifier", "route": "", "words": 0, "file": "", "sections": "", "data": "", "link": "",
                "note": ""}
         troubles, paper = [], {}
         own, name = names[raw]
@@ -2139,7 +2191,7 @@ def read(run, args):
             known, address = identify(raw), re.match(r"https?://", raw)
             if not known and not address:
                 return row
-            paper = look_up(run, known, troubles) if known else {"links": []}
+            paper = look_up(run, known, troubles) if known else {"links": [], "page": raw}
             if address and (not known or raw.lower().endswith(".pdf")):
                 paper["links"].insert(0, raw)
             route, lines = full_text(run, paper, folder, name, troubles)
@@ -2152,10 +2204,16 @@ def read(run, args):
                     "note": "read the PDF itself, or install pdftotext (poppler) for text"}
         if doi := paper.get("doi"):
             row["link"] = library.replace("{doi}", doi) if "{doi}" in library else library + "https://doi.org/" + doi
-        row.update(route=route or "", status="full text" if lines else "abstract only" if paper.get("abstract") else "nothing")
+        web = lines and paper.get("web")
+        route = "web page" if web else route
+        row.update(route=route or "", status="web page" if web else "full text" if lines else "abstract only" if paper.get("abstract") else "nothing")
         words = sum(len(line.split()) for line in lines)
-        if lines and words < 300:
+        if web:
+            row["note"] = "look whether the whole text is there, or only a summary"
+        elif lines and words < 300:
             row["note"] = "very little text: probably a scan or a cover page"
+        places = list(dict.fromkeys(f"https://{'doi.org/' * found.startswith('10.')}{found}" for found in DATA.findall("\n".join(lines))))
+        row["data"] = " ".join(places[:10]) + f" and {len(places) - 10} more" * (len(places) > 10)
         if lines and paper.get("text_note"):
             row["note"] = "; ".join(filter(None, [row["note"], paper["text_note"]]))
         if lines and paper.get("other_version") and route == "PMC":
@@ -2165,9 +2223,10 @@ def read(run, args):
             row["note"] = "; ".join(filter(None, [
                 (scan := pdf if route == "own file" else paper.get("scan")) and f"no readable text in {scan}, probably a scan: look at its pages, or run OCR (ocrmypdf -q --force-ocr IN.pdf OUT.pdf) and papers read OUT.pdf",
                 paper.get("strange") and f"a copy was left out, neither title nor author is at its start: {paper['strange']}",
-                paper.get("by_hand") and f"an open copy refuses programs, open it by hand: {paper['by_hand']}",
+                paper.get("by_hand") and f"no program can read an open copy, open it by hand: {paper['by_hand']}",
                 earlier and ("an earlier version, often free: https://doi.org/" if earlier.startswith("10.2139/")  # SSRN refuses programs
-                             else "an earlier version: papers read ") + earlier]))
+                             else "an earlier version: papers read ") + earlier])) or (
+                    "no open copy known: search the web for the title with pdf" if paper.get("title") else "no index asked knows it: see whether papers check finds it")
         if not lines and troubles:
             row.update(status="unknown", note="try again later: " + "; ".join(dict.fromkeys(troubles)))
         if not lines and paper.get("abstract"):
@@ -2191,7 +2250,7 @@ def read(run, args):
     add_working_papers(run, pending)
     rows = [report(**one) if "lines" in one else one for one in found]
     openalex.write(run, args, rows)
-    if failed := [row["input"] for row in rows if row["status"] not in ("full text", "PDF file")]:
+    if failed := [row["input"] for row in rows if row["status"] not in ("full text", "web page", "PDF file")]:
         run.warn(f"no full text for {len(failed)} of {len(rows)}: {' '.join(failed)}")
 
 
@@ -2420,7 +2479,7 @@ def table_entry(row):
 def read_references(args):
     entries = []
     for item in args.items:
-        if item != "-" and not os.path.isfile(item):
+        if item != "-" and (not os.path.exists(item) or os.path.isdir(item)):  # a pipe is no file, but can be read
             entry = reference(item)
             if os.path.isdir(item):
                 raise Fail(f"{item} is a folder; name the file")
@@ -2503,6 +2562,15 @@ def registered(run, doi):
         if not absent(problem):
             raise
     return None
+
+
+def never_registered(run, doi):
+    """Does doi.org itself not know it? Some agencies, such as the Chinese one, have the DOI but give no record."""
+    try:
+        fetch_json(run, "doi", "/api/handles/" + urllib.parse.quote(doi, safe="/"))
+    except Fail as problem:
+        return absent(problem)
+    return False
 
 
 def registry_of(run, dois, fields):
@@ -2614,10 +2682,15 @@ def persons(record, role="author"):
     return [name for name in record.get(role) or [] if "&NA;" not in (name.get("name"), name.get("family"))]  # what some journals send for "no author"
 
 
+def held_on(record):
+    """The year of the meeting. Crossref has no other date for some proceedings, such as those of the ASEE."""
+    return ((record.get("event") or {}).get("start") or {}).get("date-parts", [[None]])[0][0]
+
+
 def facts(record):
     names = [author.get("family") or author.get("literal") or author.get("name") or "" for author in persons(record)]
     years = {(record.get(field) or {}).get("date-parts", [[None]])[0][0]
-             for field in ("issued", "published", "published-print", "published-online", "approved")}  # the last one for a thesis
+             for field in ("issued", "published", "published-print", "published-online", "approved")} - {None} or {held_on(record)}  # approved: for a thesis
     main, extra = untagged(first(record.get("title"))), untagged(first(record.get("subtitle")))
     full = re.sub(r"(?:\s+|(?<=[a-z]{3}))[*\u2020\u2021]+$", "", main)  # of a footnote
     full = f"{full}: {extra}" if extra and key(extra) not in key(full) else full
@@ -3042,7 +3115,7 @@ def published_version(run, doi, record, articles):
     return (articles if doi in articles else arxiv_articles(run, [doi])).get(doi, "")
 
 
-CHECKED = ("DOI,type,title,subtitle,author,issued,approved,published,published-print,published-online,container-title,relation,"
+CHECKED = ("DOI,type,title,subtitle,author,issued,event,approved,published,published-print,published-online,container-title,relation,"
            "updated-by,update-to,volume,page,article-number")  # what facts, notices, is_working_paper and published_version read
 
 
@@ -3079,12 +3152,12 @@ def check(run, args):
             if not doi and paper.get("title"):  # many older papers have no DOI
                 record = {"title": paper["title"], "author": [{"family": (paper["authors"] or "").split(";")[0].split(" ")[-1]}],
                           "issued": {"date-parts": [[paper["year"]]]}}
-            dead = bool(doi and not record and not doi.startswith(CRAN))
+            dead = bool(doi and not record and not doi.startswith(CRAN)) and never_registered(run, doi)
             record = record or find_reference(run, entry, known_record)
         except Fail as problem:
             return {**row, "verdict": "unknown", "differs": "DOI does not exist" if dead else "", "notices": f"try again: {problem}"}
         if not record:
-            return {**row, "verdict": "not found", "doi": doi or "", "notices": entry.get("nearest") and f"nearest, perhaps another work: {entry['nearest']}" or ""}
+            return {**row, "verdict": "not found", "differs": "DOI does not exist" if dead else "", "doi": doi or "", "notices": entry.get("nearest") and f"nearest, perhaps another work: {entry['nearest']}" or ""}
         known = facts(record)
         doi = bare_doi(record.get("DOI") or doi)
         wrong = (["DOI does not exist"] if dead else []) + compare(entry, known)
@@ -3101,7 +3174,8 @@ def check(run, args):
             with suppress(Fail):  # only a hint
                 if (right := find_reference(run, entry, known_record)) and right.get("DOI") and not compare(entry, facts(right)):
                     found.append(f"this title has the DOI {bare_doi(right['DOI'])}")
-        if by_title and "first author" in wrong and not in_journal(entry) and "book" not in record.get("type", "").replace("book-review", ""):
+        named = any(key(name) in key(entry.get("raw")) for name in known["journals"])  # "Applied Economics" without a volume
+        if by_title and "first author" in wrong and not in_journal(entry) and not named and "book" not in record.get("type", "").replace("book-review", ""):
             found.append("perhaps a review of the cited book")
         if by_title and wrong and is_working_paper(record) and in_journal(entry) and not SERIES.search(
                 " ".join(entry.get(field) or "" for field in ("journal", "journaltitle", "raw"))):
@@ -3200,7 +3274,7 @@ def check(run, args):
 
 
 STYLES = ("bibtex", "ris", "csl", "apa")  # written here; the registry writes every other style
-CITED = ("DOI,type,title,subtitle,author,editor,issued,approved,degree,published-print,container-title,volume,issue,page,article-number,publisher,ISBN,ISSN,URL")
+CITED = ("DOI,type,title,subtitle,author,editor,issued,event,approved,degree,published-print,container-title,volume,issue,page,article-number,publisher,ISBN,ISSN,URL")
 KINDS = {  # type in Crossref, OpenAlex or CSL: type in CSL, BibTeX and RIS
     **dict.fromkeys(("journal-article", "article-journal", "article", "review", "letter", "editorial"), ("article-journal", "article", "JOUR")),
     **dict.fromkeys(("proceedings-article", "paper-conference"), ("paper-conference", "inproceedings", "CPAPER")),
@@ -3217,6 +3291,8 @@ def issued(record):
     first_year, in_print = (((date or {}).get("date-parts") or [[None]])[0][0] for date in dates)
     if not first_year and record.get("approved"):  # a thesis
         return record["approved"]
+    if not first_year and (year := held_on(record)):
+        return {"date-parts": [[year]]}
     return dates[1] if record.get("volume") and first_year and in_print and int(in_print) > int(first_year) else dates[0]
 
 
@@ -3846,7 +3922,7 @@ def arguments(argv):
                        help="similar: linked by citations, in a second; citing: the works that cite them, first those that cite most of them, then by citations a year, three times as much for those that build on them; cited: their references, "
                             "by fame; important: what the field around them rests on; recent: the same for the last 3 years; reviews: papers that "
                             "cite much of the field; authors, journals, institutions")
-    eight.add_argument("--title", metavar="WORDS", help="each word must be in the title")
+    eight.add_argument("--title", metavar="WORDS", help="each word, or start of a word, must be in the title; with --show citing also a OR b")
     eight.add_argument("--since", type=int, metavar="YEAR")
     eight.add_argument("--until", type=int, metavar="YEAR")
     eight.add_argument("--limit", type=openalex.positive, default=50, help=f"50 if left out, {VIEW} at most, {S2_BATCH} for citing")

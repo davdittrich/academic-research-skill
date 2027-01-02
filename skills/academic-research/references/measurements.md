@@ -243,3 +243,34 @@ With the skill the agents used 12% fewer tokens and 28% less time. What the runs
 - **Trials.** Without the skill, a finished trial was found only through a press release. `--sources trials` gives it and 41 others in less than a second.
 - **Replications.** Three agents took the failed replication of one study for a failure of a whole paper with many studies. The text of the column now says "of a study in it".
 - **Headings.** In a text without empty lines `sections` named no methods or results. In 120 PDFs, with their empty lines taken out for the test, 1,015 headings are now marked, and about 94% of these are right.
+
+## Four new kinds of task with and without the skill
+
+On 2027-01-02 eight agents of one model did four tasks of a new kind, each once with the skill and once without any. Again the skill had no OpenAlex budget. The runs were before the changes below.
+
+| Task | Tokens with / without | Seconds with / without | Calls with / without | Result with / without |
+|---|---|---|---|---|
+| Eight reviewers for a manuscript, without ties, and four journals | 213,000 / 148,000 | 844 / 378 | 64 / 36 | Both complete |
+| Where two textbook claims come from | 146,000 / 161,000 | 270 / 243 | 33 / 31 | Both right; one read Dale's book of 1946, the other a review of 256 papers from 2024 |
+| Data, code and replications of six papers, two with a false DOI | 188,000 / 160,000 | 465 / 379 | 47 / 43 | Both found the same data and the false DOIs |
+| German and English studies on works councils | 204,000 / 203,000 | 469 / 476 | 36 / 47 | 30 studies / 23 studies |
+
+With the skill the agents used 12% more tokens and 39% more time, most of it for the reviewers, a task for which the skill had no way. What the runs showed, and what changed:
+
+- **The budget of OpenAlex.** When it was used up, `oa get`, `papers search`, `papers rank` and `papers map` went without OpenAlex, because they ask for 100 works in one request, which has a price. A lookup of a single work has none. They now look up to 300 works one by one: 60 took 1.8 seconds.
+- **Reviewers.** [openalex.md](openalex.md#people) has the commands now.
+- **Web pages.** `papers read` gave `nothing`, without a reason, for an address that is no PDF. It now takes the text of the page.
+- **Data.** Of 76 open articles from five fields, 21 hold an address of data or code. `papers read` lists them. `papers check` had found one of the three in the task.
+- **Replications.** `papers network --show citing --title` now takes `a OR b`. It finds a reproduction that FLoRA lacks.
+- **A false DOI.** `papers check` said `not found` and no more. It now says that the DOI does not exist.
+- **Cookies.** One repository sends each visitor without its cookie back to the same address. With cookies, one more of 220 open copies can be read, and none less.
+- **Proceedings.** Crossref has no date for most papers of the ASEE. The year now comes from the meeting.
+
+The two tasks that the skill lost, run once more after the changes:
+
+| Task | Tokens before / after / without | Seconds before / after / without |
+|---|---|---|
+| Data, code and replications | 188,000 / 162,000 / 160,000 | 465 / 316 / 379 |
+| Reviewers and journals | 213,000 / 222,000 / 148,000 | 844 / 567 / 378 |
+
+With the first one the agent now found three reproductions, not one. For the reviewers the skill is still behind: its check of who writes with whom needs OpenAlex budget, which was used up, so the agent wrote own programs again. This task was not measured with budget.

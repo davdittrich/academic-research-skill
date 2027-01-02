@@ -114,7 +114,7 @@ The API works without a key, but all users of one network address share $0.10 a 
 
 | Call | Price |
 |---|---|
-| Single lookup, `--check` | free |
+| Single lookup, `--check` | free, also when the budget of the day is used up: `oa get`, `papers check` and `papers search` then ask for up to 300 works one by one |
 | List page (100 rows), table, or 100 identifiers | $0.0001 |
 | Search or semantic page, or a table on a search | $0.001 |
 | Relevance order, once for each search | $0.001 |
@@ -147,6 +147,21 @@ oa list works --filter primary_topic.id:T10878 --filter publication_year:2020-20
 ```
 
 A table has at most 200 groups for each field. The script warns when it is full. Then narrow the filter, or split it by year.
+
+## People
+
+Reviewers for a manuscript, or anyone with work on a topic:
+
+```bash
+# Who writes around 3 to 10 papers that the manuscript builds on; no budget needed
+papers network DOI DOI DOI --show authors --since 2022 --limit 50
+# Where they work now, and in which country; free
+oa get A5067184382 A5023888391 --select id,display_name,last_known_institutions
+# With whom they wrote since 2021: run it for the author of the manuscript, then for each candidate
+oa list works --filter authorships.author.id:A5067184382 --filter 'publication_year:>2020' --group-by authorships.author.id
+```
+
+Drop candidates who are in the list of an author of the manuscript, who work at the same place, or who are in the list of another candidate. Read a recent paper of each one that you name. OpenAlex can split one person into several or join two of one name, and its place of work can be old: look at the person's own page. An empty list is no proof that there are no ties.
 
 ## Lists
 

@@ -479,7 +479,7 @@ class PapersTest(unittest.TestCase):
 
     def test_and_beside_or_needs_brackets(self):  # the sources read `a OR b AND c` differently
         for query in ("a OR b AND c", "a b OR c", "a OR b NOT c", "x AND (a OR b c)"):
-            with self.subTest(query), self.assertRaisesRegex(papers.Fail, "brackets"):
+            with self.subTest(query), self.assertRaisesRegex(papers.Fail, "brackets.*quotes"):
                 papers.translate(query)
         for query in ("(a OR b) AND c", "a OR (b c)", "(a OR b) NOT (c OR d) e"):
             papers.translate(query)
@@ -630,7 +630,7 @@ class PapersTest(unittest.TestCase):
         with mock.patch.object(Sources, "on_s2", on_s2):
             self.assertEqual([row["id"] for row in self.rows("network", *seeds)], [f"10.1000/{name}" for name in ("c", "e", "old", "b", "a", "f")])
             self.assertIn("6 works cite them", self.err)
-            self.assertEqual([row["id"] for row in self.rows("network", *seeds, "--since", "2010", "--title", "trust", "--limit", "2")], ["10.1000/c", "10.1000/e"])
+            self.assertEqual([row["id"] for row in self.rows("network", *seeds, "--since", "2010", "--title", "nobody OR trus", "--limit", "2")], ["10.1000/c", "10.1000/e"])
             self.rows("network", "10.1000/seed", "pmid:8", "--show", "citing")
             self.assertIn("not in Semantic Scholar: pmid:8", self.err)
         with mock.patch.object(Sources, "on_s2", lambda handler, *_: handler.reply({}, 429)):
@@ -688,7 +688,7 @@ class PapersTest(unittest.TestCase):
         self.assertIn("not in the network: 10.1000/none", self.err)
 
     def test_network_refuses_what_a_view_cannot_do(self):
-        for argv in (["--show", "similar", "--since", "2020"], ["--show", "cited", "--title", "x"], ["--show", "authors", "--exclude", "x.csv"],
+        for argv in (["--show", "similar", "--since", "2020"], ["--show", "cited", "--title", "x"], ["--show", "recent", "--title", "x OR y"], ["--show", "authors", "--exclude", "x.csv"],
                      ["--limit", "101"]):
             with self.subTest(argv):
                 self.rows("network", "10.1000/seed", *argv, code=1)
@@ -969,6 +969,102 @@ class PapersTest(unittest.TestCase):
         self.assertEqual((row["verdict"], row["differs"], row["author"]), ("differs", "first author", "Breiman"))
         row, = self.rows("check", "Cutler, A. (2001). Random forests. Machine Learning, 46(1), 5-32.", code=1)
         self.assertEqual(row["verdict"], "not found")
+
+    def test_a_web_page(self):
+        pages = {"old": "<html><body><h2>Chapter VII</h2><p>He \u201csaved\u201d a third</body>".encode("cp1252"), "new": "<p>Caf\u00e9".encode()}
+        with mock.patch.object(Sources, "on_files", lambda source, rest, _: source.reply(pages[rest])):
+            old, new = self.rows("read", f"{self.base}/files/old", f"{self.base}/files/new", "--folder", self.folder)
+        self.assertEqual((old["status"], old["route"], old["sections"]), ("web page", "web page", "3 Chapter VII"))
+        self.assertIn("only a summary", old["note"])
+        self.assertIn("He \u201csaved\u201d a third", Path(old["file"]).read_text(encoding="utf-8"))
+        self.assertIn("Caf\u00e9", Path(new["file"]).read_text(encoding="utf-8"))
+        self.assertNotIn("WARNING", self.err)
+        self.server.works["10.1000/s"] = {**work(9, TITLE, "10.1000/s"), "best_oa_location": {"is_oa": True, "pdf_url": f"{self.base}/files/landing"}}
+        row, = self.rows("read", "10.1000/s", "--folder", self.folder)  # the page before a PDF is no text
+        self.assertEqual(row["words"], "0")
+
+    def test_what_is_read_as_a_web_page(self):
+        russian = "\u0427\u0443\u0436\u043e\u0435 \u043d\u0435\u0431\u043e"
+        for raw, lines in ((f'<meta http-equiv=x content="text/html; charset=windows-1251"><p>{russian}'.encode("cp1251"), [russian]),
+                           (b"1. Introduction\nOne line\nThe next", ["1. Introduction", "One line", "The next"]),
+                           (b"<html><head><title>T</title><body><p>Text", ["Text"])):
+            self.assertEqual(papers.web_lines(raw), lines)
+        for raw in (b"PK\3\4\0\0", russian.encode("cp1251")):
+            with self.assertRaises(papers.Fail):
+                papers.web_lines(raw)
+
+    def test_a_registered_doi_without_a_record(self):
+        usual = Sources.on_doi
+        with mock.patch.object(Sources, "on_doi", lambda source, rest, params: source.reply({"responseCode": 1}) if "handles" in rest else usual(source, rest, params)):
+            row, = self.rows("check", "10.1000/gone", code=1)
+        self.assertEqual((row["verdict"], row["differs"]), ("not found", ""))
+
+    def test_a_failed_batch_keeps_the_others(self):
+        problems = []
+        self.server.works = {f"10.1000/{n}": work(n, f"Paper {n}", f"10.1000/{n}") for n in range(1, 5)}
+
+        def half(source, rest, params):
+            return source.reply({"message": "no"}, 400) if "10.1000/1" in params["filter"] else source.reply({"results": [work(3, "Paper 3", "10.1000/3")]})
+        with mock.patch.object(Sources, "on_openalex", half), mock.patch.object(openalex, "PAGE", 2):
+            found = papers.known_works(openalex.Run(), {"doi": list(self.server.works)}, "id", problems)
+        self.assertEqual((len(found), len(problems)), (1, 1))
+
+    def test_addresses_of_data_in_a_text(self):
+        text = ("<p>Data: https://osf.io/9av87/?view_only=8bb92, code (https://github.com/me/trust-game). Also https://doi.org/10.7910/DVN/MJK1L5related,"
+                "osf.io/preprints/abc and again https://osf.io/9av87/?view_only=8bb92</p>")
+        with mock.patch.object(Sources, "on_files", lambda source, *_: source.reply(text)):
+            row, = self.rows("read", f"{self.base}/files/page", "--folder", self.folder)
+        self.assertEqual(row["data"], "https://osf.io/9av87/?view_only=8bb92 https://github.com/me/trust-game https://doi.org/10.7910/DVN/MJK1L5")
+
+    def test_without_budget_works_are_asked_alone(self):
+        usual = Sources.on_openalex
+
+        def spent(source, rest, params):
+            if "filter" in params or "search" in str(params):
+                return source.reply({"message": "Daily budget used up. Resets at 07:14 UTC.", "reason": "daily_budget"}, 429)
+            usual(source, rest, params)
+        self.server.works = {"10.1000/a": {**work(1, TITLE, "10.1000/a"), "cited_by_count": 77, "is_retracted": True}}
+        with mock.patch.object(Sources, "on_openalex", spent):
+            rows = self.rows("search", "trust", "--sources", "pubmed", "--columns", "id,cited_by_count")
+            self.assertIn({"id": "W1", "cited_by_count": "77"}, rows)
+            self.assertNotIn("some rows lack", self.err)
+            self.server.works["10.1000/good"] = {**work(2, TITLE, "10.1000/good"), "is_retracted": True}
+            row, _ = self.rows("check", "10.1000/good", "10.1000/found", code=1)
+            self.assertIn("marked as retracted in OpenAlex", row["notices"])
+            with mock.patch.object(openalex, "ALONE", 1):
+                self.rows("search", "trust", "--sources", "pubmed")
+                self.assertIn("some rows lack OpenAlex ID, citations or abstract: HTTP 429", self.err)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "Windows has no such pipe")
+    def test_references_from_a_pipe(self):
+        pipe = self.folder / "pipe"
+        os.mkfifo(pipe)
+        threading.Thread(target=lambda: pipe.write_text("10.1000/good\n"), daemon=True).start()
+        self.assertEqual([row["doi"] for row in self.rows("check", pipe)], ["10.1000/good"])
+
+    def test_a_host_that_wants_its_cookie_back(self):
+        def files(source, *_):
+            if "seen=1" in (source.headers["Cookie"] or ""):
+                return source.reply("<p>The text")
+            source.reply("", 302, Location=source.path, Set_Cookie="seen=1")
+        with mock.patch.object(Sources, "on_files", files):
+            row, = self.rows("read", f"{self.base}/files/page", "--folder", self.folder)
+        self.assertEqual(row["status"], "web page")
+
+    def test_a_doi_that_does_not_exist(self):
+        row, = self.rows("check", "10.1000/gone", code=1)
+        self.assertEqual((row["verdict"], row["differs"]), ("not found", "DOI does not exist"))
+
+    def test_a_journal_without_volume_is_no_book(self):
+        self.server.lines = [crossref("10.1000/w", "Works councils, wages and job satisfaction", author=[{"family": "Grund"}], **{"container-title": ["Applied Economics"]})]
+        for line, notice in (("Applied Economics.", ""), ("Routledge.", "perhaps a review of the cited book")):
+            row, = self.rows("check", f"Pfeifer, C. (2019). Works councils, wages and job satisfaction. {line}", code=1)
+            self.assertEqual((row["differs"], row["notices"]), ("first author", notice))
+
+    def test_proceedings_without_a_date(self):
+        record = crossref("10.1000/p", type="proceedings-article", issued={"date-parts": [[None]]}, event={"start": {"date-parts": [[2009, 6, 14]]}})
+        self.assertEqual(papers.facts(record)["years"], [2009])
+        self.assertEqual(papers.issued(record), {"date-parts": [[2009]]})
 
     def test_letter_salad_is_no_text(self):
         salad = "nzlA issut)I SHHM gnbftoW isqs nsibliilD iodsd aBout " * 60
@@ -2923,7 +3019,7 @@ class PapersTest(unittest.TestCase):
         self.server.titled = [places(TITLE, ("10.2139/ssrn.1", "repository")), places(TITLE, ("10.3386/w1", "repository"))]
         with mock.patch.object(papers, "full_text", lambda run, paper, *_: paper.update(by_hand="https://x.org/a.pdf") or (None, [])):
             row, = self.rows("read", "10.1000/good", "--folder", self.folder / "p")
-        self.assertEqual(row["note"], "an open copy refuses programs, open it by hand: https://x.org/a.pdf; an earlier version: papers read 10.3386/w1")
+        self.assertEqual(row["note"], "no program can read an open copy, open it by hand: https://x.org/a.pdf; an earlier version: papers read 10.3386/w1")
 
     def test_no_question_about_a_paper_with_text(self):
         self.server.works["10.1000/good"] = work(1, TITLE, "10.1000/good", ids={"pmcid": "PMC5"})
