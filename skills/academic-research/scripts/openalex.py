@@ -28,14 +28,13 @@ import random
 import re
 import shutil
 import sys
-import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import zlib
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from pathlib import Path
 
 API = "https://api.openalex.org"
@@ -79,6 +78,7 @@ class Run:
     def __init__(self, fresh=False):
         self.fresh, self.reused = fresh, 0
         self.costs, self.left, self.total, self.oql, self.rows, self.grouped = [], None, None, None, 0, False
+        self.unknown = set()  # identifiers that OpenAlex does not have: such an answer is not saved
         self.titles = {}  # answers that papers.py asked for ahead
         self.silent = set()  # hosts of links that let a request time out
         self.warnings = {}  # a dict keeps the order and drops repeats
@@ -151,30 +151,52 @@ def saved_answer(file):
     return None
 
 
-def write_whole(file, data):
-    """Threads, other runs and a full disk never leave half a file."""
-    if file.exists() and not file.is_file():
-        file.write_bytes(data)  # a device or a pipe
+@contextmanager
+def whole_file(file, binary=False):
+    """A stream that takes the place of the file at the end: a failure, Ctrl-C, another run or a full disk never leaves half a file."""
+    how = {} if binary else {"encoding": "utf-8", "errors": "replace", "newline": ""}  # an answer can hold half of a character
+    file, mode = Path(file), "wb" if binary else "w"
+    if file.exists() and not (file.is_file() and os.access(file.resolve().parent, os.W_OK)):
+        with open(file, mode, **how) as stream:  # a device, a pipe, or a folder that takes no second file
+            yield stream
         return
-    if not file.parent.is_dir():
-        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(file))  # else the error names the temporary file
-    with tempfile.NamedTemporaryFile(dir=file.parent, delete=False) as part:
-        try:
-            part.write(data)
-            part.close()
-            if file.exists():
-                shutil.copymode(file, part.name)
-            os.replace(part.name, file)
-        except OSError:
-            os.unlink(part.name)
-            raise
+    file = file.resolve()  # a link stays a link
+    part = file.with_name(f"{file.name}.{random.getrandbits(48):x}.part")
+    try:
+        with open(part, mode, **how) as stream:
+            yield stream
+        if file.exists():
+            shutil.copymode(file, part)
+        os.replace(part, file)
+    finally:
+        part.unlink(missing_ok=True)
+
+
+@contextmanager
+def guarded():
+    """An answer in a form that nobody foresaw is a Fail: it costs one item, not the command."""
+    try:
+        yield
+    except (Fail, OSError):
+        raise
+    except Exception as error:
+        raise Fail(f"unexpected answer, {type(error).__name__}: {error}") from error
+
+
+def check_targets(args):
+    """A wrong file name is told before the requests, not after them."""
+    for file in filter(None, (args.out, getattr(args, "log", None))):
+        if Path(file).is_dir() or not Path(file).parent.is_dir():
+            problem = errno.EISDIR if Path(file).is_dir() else errno.ENOENT
+            raise OSError(problem, os.strerror(problem), file)
 
 
 def save_answer(file, raw):
     """Best effort: a folder that cannot be written costs only the saving."""
     with suppress(OSError):
         file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        write_whole(file, gzip.compress(raw, 1))
+        with whole_file(file, binary=True) as stream:
+            stream.write(gzip.compress(raw, 1))
 
 
 def drop_old_answers():
@@ -426,7 +448,8 @@ def write(run, args, rows):
             raise Fail(f"no column {', '.join(unknown)}; there are: {', '.join(fields)}")
         fields = wanted
         rows = ({column: row.get(column) for column in wanted} for row in rows)
-    with open(args.out, "w", newline="", encoding="utf-8") if args.out else nullcontext(sys.stdout) as stream:
+    count = 0
+    with whole_file(args.out) if args.out else nullcontext(sys.stdout) as stream:
         if args.select or (args.out or "").endswith(".jsonl"):
             put = lambda row: stream.write(json.dumps(row, ensure_ascii=False) + "\n")
         else:
@@ -439,7 +462,9 @@ def write(run, args, rows):
             if len(text := row.get("abstract") or "") > most:
                 row = {**row, "abstract": f"{text[:most]} [{len(text) - most:,} more characters{'' if args.out else ', --out FILE keeps more'}]"}
             put(row)
-            run.rows += 1
+            count += 1
+            run.rows += not args.out
+    run.rows += count if args.out else 0  # after a failure the file holds none of them
 
 
 def locate(raw):
@@ -479,45 +504,77 @@ def read_ids(args):
     return entities.pop(), {given: key for given, (_, key) in wanted.items()}
 
 
+def single(run, entity, name, extra):
+    """The record of one identifier, for free, or None."""
+    if (entity, name) in run.unknown:
+        return None
+    try:
+        return call(run, f"/{entity}/{urllib.parse.quote(name, safe=':/')}", extra)
+    except Fail as problem:
+        if problem.code == 404:
+            run.unknown.add((entity, name))
+        elif problem.code != 400 or "not a valid field" in str(problem):  # of --select; else the identifier is malformed
+            raise
+
+
+def known_works(run, wanted, select, problems=None):
+    """The records of {"openalex", "doi" or "pmid": identifiers}, in any order; what OpenAlex does not know is left out.
+
+    A request for 100 works has a price, one for a single work has none. Asked alone are: a few works without budget,
+    a batch that one malformed identifier refused, and identifiers with a sign of the filter language.
+    A failure ends it, or goes to the list `problems` when the caller can use a part.
+    """
+    few, extra, refusals = sum(map(len, wanted.values())) <= ALONE, {"select": select} if select else {}, []
+
+    def failed(problem):
+        if problems is None:
+            raise problem
+        problems.append(problem)
+
+    def look(job):
+        kind, batch = job
+        found, left = [], [value for value in batch if re.search(r"[,|+]", value)]
+        try:
+            if plain := [value for value in batch if value not in left]:
+                found = call(run, "/works", {"filter": f"{kind}:{'|'.join(plain)}", "per_page": PAGE, **extra})["results"]
+        except Fail as problem:
+            if problem.code == 400:
+                refusals.append(problem)
+            if problem.code == 400 or problem.spent() and few:
+                left = batch
+            else:
+                failed(problem)
+        return found, [value if kind == "openalex" else f"{kind}:{value}" for value in left]
+
+    def alone(name):
+        try:
+            return single(run, "works", name, extra)
+        except Fail as problem:
+            failed(problem)
+
+    with pool() as workers:
+        parts = list(workers.map(look, [(kind, batch) for kind, values in wanted.items() for batch in chunks(values, PAGE)]))
+        works = [work for found, _ in parts for work in found]
+        works += filter(None, workers.map(alone, [name for _, left in parts for name in left]))
+    if refusals and not works and not any(("works", name) in run.unknown for _, left in parts for name in left):  # the question is refused, not one identifier
+        failed(refusals[0])
+    return works
+
+
 def resolve(run, entity, wanted, select):
     """Yield (given ID, record or None) in the order given."""
     if select and entity == "works":  # id and doi match the answers to the input
         select = ",".join(dict.fromkeys(["id", "doi", *select.split(",")]))
-    extra = {"select": select} if select else {}
-
-    found = {}
-    batches = {"openalex": [], "doi": []}
-    for key in wanted.values():
-        if entity == "works" and len(wanted) > 1 and not re.search(r"[,|+]", key):
-            if key.startswith("doi:"):
-                batches["doi"].append(key[4:])
-            elif key.startswith("W"):
-                batches["openalex"].append(key)
-    filters = [f"{field}:{'|'.join(batch)}" for field, values in batches.items() for batch in chunks(values, PAGE)]
-
-    def fetch(chosen):
-        try:
-            return call(run, "/works", {"filter": chosen, "per_page": PAGE, **extra})["results"]
-        except Fail as problem:
-            if problem.code != 400 and not (problem.spent() and len(wanted) <= ALONE):
-                raise
-            return []  # one malformed ID refuses the batch; the single lookups below sort it out
+    found, many = {}, entity == "works" and len(wanted) > 1  # one alone is free
+    batches = {"openalex": [key for key in wanted.values() if many and key.startswith("W")],
+               "doi": [key[4:] for key in wanted.values() if many and key.startswith("doi:")]}
+    for record in known_works(run, batches, select):
+        found[short(record["id"])] = found["doi:" + short(record.get("doi")).lower()] = record
 
     def lookup(key):
-        record = found.get(key if key.startswith("W") else key.lower())
-        if record:
-            return record
-        try:
-            return call(run, f"/{entity}/{urllib.parse.quote(key, safe=':/')}", extra)
-        except Fail as problem:
-            if problem.code in (400, 404):
-                return None
-            raise
+        return found.get(key if key.startswith("W") else key.lower()) or single(run, entity, key, {"select": select} if select else {})
 
     with pool() as workers:
-        for record in itertools.chain.from_iterable(workers.map(fetch, filters)):
-            found[short(record["id"])] = record
-            found["doi:" + short(record.get("doi")).lower()] = record
         yield from zip(wanted, workers.map(lookup, wanted.values()))
 
 
@@ -532,6 +589,8 @@ def get(run, args):
                 missing.append(given)
             else:
                 yield {"input": given, **shape(record)}
+        if len(missing) == len(wanted):  # before `write` opens the file
+            raise Fail(f"not in OpenAlex: {' '.join(missing)}")
 
     write(run, args, rows())
     if missing:
@@ -812,14 +871,19 @@ def log(args, lines, *merged):
     today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M")
     since, until = getattr(args, "since", None), getattr(args, "until", None)
     span = f"{since or ''}-{until or ''}" if since or until else "all" if merged else ""  # a query of openalex.py holds its years
-    header = not Path(args.log).exists()
-    with open(args.log, "a", encoding="utf-8") as stream:
-        if header:
-            stream.write("| UTC | Source | Query as sent | Years | Hits | Read |\n|---|---|---|---|---|---|\n")
-        for name, query, total, count in lines:
-            stream.write(f"| {today} | {name} | `{' '.join(query.split()).replace('|', chr(92) + '|')}` | {span} | {'' if total is None else total} | {count} |\n")
-        for text in merged:
-            stream.write(f"| {today} | merged | {text} | | | |\n")
+    rows = "".join(f"| {today} | {name} | `{' '.join(query.split()).replace('|', chr(92) + '|')}` | {span} | {'' if total is None else total} | {count} |" + "\n"
+                   for name, query, total, count in lines)
+    rows += "".join(f"| {today} | merged | {text} | | | |\n" for text in merged)
+
+    def append(text, **how):
+        with open(args.log, "a", encoding="utf-8", errors="replace", **how) as stream:
+            stream.write(text)
+
+    try:  # of two commands that start the file together, one creates it
+        append("| UTC | Source | Query as sent | Years | Hits | Read |\n|---|---|---|---|---|---|\n" + rows,
+               opener=lambda file, flags: os.open(file, flags | os.O_EXCL, 0o666))
+    except FileExistsError:
+        append(rows)
 
 
 def positive(text):
@@ -889,6 +953,7 @@ def main(argv=None):
     run = Run(args.fresh)
     drop_old_answers()
     try:
+        check_targets(args)
         args.run(run, args)
         if args.log and run.oql:
             log(args, [(f"openalex {args.command}", run.oql, run.total, run.rows)])
@@ -902,7 +967,7 @@ def main(argv=None):
 
 def start(main):
     for stream in (sys.stdout, sys.stderr):  # Windows has its own encoding, without most letters
-        stream.reconfigure(encoding="utf-8", errors=stream.errors)
+        stream.reconfigure(encoding="utf-8", errors="replace")  # an answer can hold half of a character
     sys.exit(main())
 
 

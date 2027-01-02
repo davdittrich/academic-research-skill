@@ -1000,14 +1000,81 @@ class PapersTest(unittest.TestCase):
         self.assertEqual((row["verdict"], row["differs"]), ("not found", ""))
 
     def test_a_failed_batch_keeps_the_others(self):
-        problems = []
         self.server.works = {f"10.1000/{n}": work(n, f"Paper {n}", f"10.1000/{n}") for n in range(1, 5)}
+        usual = Sources.on_openalex
+        del self.server.works["10.1000/2"]
+        for code, expected in ((503, (1, 1)), (400, (2, 0))):  # one malformed identifier refuses a batch: then each is asked alone
+            def half(source, rest, params):
+                if "filter" not in params:
+                    return usual(source, rest, params)
+                return source.reply({"message": "no"}, code) if "10.1000/1" in params["filter"] else source.reply({"results": [work(3, "Paper 3", "10.1000/3")]})
+            problems = []
+            with mock.patch.object(Sources, "on_openalex", half), mock.patch.object(openalex, "PAGE", 2):
+                found = openalex.known_works(openalex.Run(True), {"doi": [f"10.1000/{n}" for n in range(1, 5)]}, "id", problems)
+            self.assertEqual((len(found), len(problems)), expected, code)
+        with mock.patch.object(Sources, "on_openalex", half):  # the answer that a work is unknown is not saved
+            self.server.seen.clear()
+            found = dict(openalex.resolve(openalex.Run(True), "works", {"a": "doi:10.1000/1", "b": "doi:10.1000/2"}, "id"))
+        self.assertEqual((bool(found["a"]), found["b"], sum("10.1000/2" in path for path, _, _ in self.server.seen)), (True, None, 1))
 
-        def half(source, rest, params):
-            return source.reply({"message": "no"}, 400) if "10.1000/1" in params["filter"] else source.reply({"results": [work(3, "Paper 3", "10.1000/3")]})
-        with mock.patch.object(Sources, "on_openalex", half), mock.patch.object(openalex, "PAGE", 2):
-            found = papers.known_works(openalex.Run(), {"doi": list(self.server.works)}, "id", problems)
-        self.assertEqual((len(found), len(problems)), (1, 1))
+    def test_a_failure_leaves_the_old_file(self):
+        old = self.folder / "old.bib"
+        old.write_text("mine")
+        self.server.broken = {"/crossref": 404, "/datacite": 404, "/doi": 404}
+        self.assertEqual(self.run_cli("cite", "10.1000/none", "--out", old)[0], 1)
+        self.assertEqual(old.read_text(), "mine")
+
+    def test_wrong_file_names_are_told_before_the_requests(self):
+        (self.folder / "x.csv").write_text("title\nA\n")
+        for option, file in (("--exclude", "none.csv"), ("--exclude", "x.csv"), ("--out", "no/x.csv"), ("--log", "no/log.md")):
+            self.assertEqual(self.run_cli("search", "trust", option, self.folder / file)[0], 1, file)
+            self.assertIn(str(self.folder / file), self.err)
+        self.assertEqual(self.server.seen, [])
+        self.assertEqual(self.run_cli("read", "10.1000/none", "--folder", self.folder / "new", "--out", self.folder / "new/read.csv")[0], 0, self.err)
+
+    def test_an_unexpected_answer_costs_one_item(self):
+        def odd(source, rest, params):
+            source.reply({"response": {"docs": []}})
+        out = self.folder / "found.csv"
+        self.server.results[0]["display_name"] = "Trust \ud83d in strangers"
+        with mock.patch.object(Sources, "on_eric", odd):
+            self.assertEqual(self.run_cli("search", "trust", "--sources", "openalex,eric", "--out", out)[0], 0, self.err)
+        self.assertIn("NOT SEARCHED eric: unexpected answer, KeyError", self.err)
+        self.assertIn("Trust ? in strangers", out.read_text())
+        rows = self.rows("read", "http://[bad", "10.1000/none", "--folder", self.folder / "p")
+        self.assertEqual([row["status"] for row in rows], ["unknown", "nothing"])
+        self.assertEqual(papers.facts({"issued": {"date-parts": [[]]}, "event": {"start": {"date-parts": []}}})["years"], [])
+        usual = papers.facts
+        with mock.patch.object(papers, "facts", lambda record: usual(record) if record["DOI"] != "10.1000/b" else 1 / 0), \
+                mock.patch.object(papers, "registered", lambda run, doi: {"DOI": doi, "title": "Trust"}):
+            rows = self.rows("check", "10.1000/a", "10.1000/b", code=1)
+        self.assertEqual([row["verdict"] for row in rows], ["ok", "unknown"])
+
+    def test_a_pdf_of_the_user_stays(self):
+        folder = self.folder / "p"
+        folder.mkdir()
+        mine = folder / "10.1000_s.pdf"
+        mine.write_bytes(b"mine")
+        self.server.works["10.1000/s"] = {**work(9, TITLE, "10.1000/s"), "locations": [{"is_oa": True, "pdf_url": f"{self.base}/files/paper.pdf"}]}
+        for text, files in ((["Design for Pereira", "Paula Grajales"] * 200, 1), ([TITLE, "Joyce Berg"] * 200, 2), ([TITLE, "Joyce Berg"] * 200, 2)):
+            with mock.patch.object(papers, "pdf_lines", lambda _: text):
+                self.rows("read", "10.1000/s", "--folder", folder)
+            self.assertEqual((mine.read_bytes(), len(list(folder.glob("*.pdf")))), (b"mine", files))
+
+    def test_texts_of_two_files_with_one_name_in_two_runs(self):
+        for name in ("a", "b"):
+            (self.folder / name).mkdir()
+            (self.folder / name / "paper.pdf").write_bytes(b"%PDF")
+        with mock.patch.object(papers, "pdf_lines", lambda file: [f"text of {file.parent.name}"]):
+            files = [self.rows("read", self.folder / name / "paper.pdf", "--folder", self.folder / "p")[0]["file"] for name in "aba"]
+        self.assertEqual([Path(file).read_text().splitlines()[-1] for file in files], ["text of a", "text of b", "text of a"])
+        self.assertEqual(files[0], files[2])
+
+    def test_an_ellipsis_skips_no_chapter(self):
+        text, far = "wefindthatthetreatment", "x" * 20_000
+        self.assertEqual(papers.place_of([text, "hasnoeffect"], text + far + "hasnoeffect"), -1)
+        self.assertEqual(papers.place_of([text, "hasnoeffect"], text + far + text + "onwealthhasnoeffect"), len(text + far))
+        self.assertEqual(papers.place_of([], text), -1)
 
     def test_addresses_of_data_in_a_text(self):
         text = ("<p>Data: https://osf.io/9av87/?view_only=8bb92, code (https://github.com/me/trust-game). Also https://doi.org/10.7910/DVN/MJK1L5related,"

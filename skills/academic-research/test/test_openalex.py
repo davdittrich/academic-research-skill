@@ -546,6 +546,35 @@ class OpenAlexTest(unittest.TestCase):
             self.assertEqual(self.sleep.call_count, openalex.TRIES - 1)
             self.sleep.reset_mock()
 
+    def test_a_failure_leaves_the_old_file(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        old = Path(folder.name, "old.csv")
+        old.write_text("mine")
+        args = openalex.arguments(["get", "W1", "--out", str(old)])
+        for error in (openalex.Fail("no"), KeyboardInterrupt()):
+            def rows():
+                yield {"id": "W1"}
+                raise error
+            with self.assertRaises(type(error)):
+                openalex.write(openalex.Run(), args, rows())
+        self.run_cli("get", "W999999999", "--out", str(old))
+        self.assertEqual((old.read_text(), os.listdir(folder.name)), ("mine", ["old.csv"]))
+        link, target = Path(folder.name, "link.csv"), Path(folder.name, "old.csv")
+        link.symlink_to(target)
+        openalex.write(openalex.Run(), openalex.arguments(["get", "W1", "--out", str(link)]), [{"id": "W1"}])
+        self.assertEqual((link.is_symlink(), target.read_text()), (True, "id\nW1\n"))
+
+    def test_one_header_when_two_commands_start_a_log(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        args = openalex.arguments(["list", "works", "--log", str(Path(folder.name, "log.md"))])
+        with mock.patch.object(openalex.Path, "exists", return_value=False):  # what both see at the same moment
+            for name in ("one", "two"):
+                openalex.log(args, [(name, "trust | x", 5, 1)])
+        lines = Path(args.log).read_text().splitlines()
+        self.assertEqual((len(lines), lines[0][:5], lines[3].count("two")), (4, "| UTC", 1))
+
     def test_documented_commands_parse(self):
         commands = list(documented())
         self.assertGreater(len(commands), 30)

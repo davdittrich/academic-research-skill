@@ -92,7 +92,8 @@ Not used: the search of MPRA and of EconPapers (`robots.txt` closes both to prog
 - Headings are marked with `##`, parts of a section with `###`. PMC and web pages name their headings. In a PDF or a text from CORE the script looks for the usual names and for numbers that run 1, 2, 3. The list can lack a section: search the file when methods or results are not in it.
 - The column `data` lists the addresses of data and code in the text (OSF, GitHub, GitLab, Zenodo, Harvard Dataverse, openICPSR, Figshare, Dryad, Mendeley Data, Code Ocean). One of them can belong to another work: look at the place. `papers check` finds data sets that carry the title of the paper.
 - A web page has the status `web page`, not `full text`: it can be a summary.
-- `[page 7]` stands where page 7 of the PDF starts. Headers, footers and page numbers that repeat are left out, so a sentence that runs over the page stays whole. `papers quotes` gives the page of each quote, or the section where a text has no pages. It counts the pages of the file: the printed number can differ.
+- It replaces no PDF, and no text of another input: a new one gets the next number, such as `_2`. Take the name from the column `file`.
+- `[page 7]` stands where page 7 of the PDF starts. Headers, footers and page numbers that repeat are left out, so a sentence that runs over the page stays whole. `papers quotes` gives the page of each quote, or the section where a text has no pages. It counts the pages of the file: the printed number can differ. The parts around an ellipsis must stand within one to two pages.
 
 ## What `papers check` catches
 
