@@ -55,7 +55,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 import openalex
-from openalex import Fail, guarded
+from openalex import BIORXIV, CRAN, DOI, SICI, Fail, bare_doi, guarded, identify
 
 URLS = {
     "pubmed": "https://eutils.ncbi.nlm.nih.gov/entrez/eutils",
@@ -110,11 +110,7 @@ COLUMNS = ("id", "title", "year", "authors", "source", "type", "cited_by_count",
            "oa_url", "is_retracted", "found_in", "same_title_as", "abstract")
 BRIEF = "id,title,year,source,cited_by_count,found_in,same_title_as"
 IDS = ("doi", "pmid", "pmcid", "arxiv")
-SICI = r"\d\.\d\.[A-Za-z]{2};"  # follows the brackets in a DOI from before about 2002: <377::AID-JCC1>3.0.CO;2-P
-DOI = rf"10\.\d{{4,9}}/[^\s\"<>{{}}]+(?:<[^\s\"<>{{}}]*>{SICI}[^\s\"<>{{}}]+)?"
 TAG = rf"</?[a-zA-Z][^<>]*>(?!{SICI})"  # markup
-BIORXIV = ("10.1101/", "10.64898/")  # the DOIs of bioRxiv and medRxiv
-ARXIV = r"(?:\d{4}\.\d{4,5}|[a-z-]+(?:\.[A-Z]{2})?/\d{7})"
 
 
 class Look(Fail):
@@ -284,48 +280,7 @@ def refused(problem):
     return problem.code in (400, 401, 403)
 
 
-# ---------------------------------------------------------------- identifiers and text
-
-def bare_doi(text):
-    text = text or ""
-    if text.startswith("http"):
-        text = re.sub("%2f", "/", text, flags=re.I)
-        text = re.sub(r"(10\.\d{4,9}/[^\s?#&]*)[?#&]\S*", r"\1", text)  # what follows the DOI in an address
-        text = re.sub(r"(10\.\d{4,9}/\S+?)(?:/(?:full|abstract|e?pdf|html|meta))+/?$", r"\1", text)
-        text = re.sub(r"^(https?://(?:academic\.oup\.com/.*10\.\d{4,9}/.+(?=/\d+$)|link\.springer\.com/.+(?=\.pdf$))).*", r"\1", text)  # a number, or the kind of file
-    found = re.search(DOI, urllib.parse.unquote(text))
-    if not found:
-        return ""
-    doi = found[0].partition("](")[0].rstrip(".,;:'*`")  # Markdown
-    while doi.endswith((")", "]")) and doi.count(doi[-1]) > doi.count("(" if doi[-1] == ")" else "["):
-        doi = doi[:-1].rstrip(".,;:'")
-    if doi.startswith(BIORXIV):
-        doi = re.sub(r"(?<=\d)v\d+(\.\w.*)?$", "", doi)  # the version in an address of bioRxiv or medRxiv
-    return re.sub(r"^(10\.1007/.+)\.pdf$", r"\1", doi.lower())
-
-
-CRAN = "10.32614/cran.package."  # packages that CRAN has archived have no DOI
-
-
-def identify(raw):
-    """{kind: value} for one identifier or address; empty when it is none."""
-    text = raw.strip()
-    if doi := bare_doi(text):
-        paper = re.fullmatch(rf"10\.48550/arxiv\.({ARXIV})(v\d+)?", doi, re.I)
-        return {"doi": f"10.48550/arxiv.{paper[1]}", "arxiv": paper[1]} if paper else {"doi": doi}
-    if found := re.fullmatch(rf"(?:https?://(?:www\.|export\.)?arxiv\.org/(?:abs|pdf|html)/|arxiv:\s*)?({ARXIV})(v\d+)?(?:\.pdf)?",
-                             text, re.I):
-        return {"arxiv": found[1], "doi": f"10.48550/arxiv.{found[1].lower()}"}
-    if found := re.search(r"\bPMC\d+", text, re.I):
-        return {"pmcid": found[0].upper()}
-    if found := re.fullmatch(r"(?:pmid:\s*|https?://pubmed\.ncbi\.nlm\.nih\.gov/)(\d+)/?", text, re.I):
-        return {"pmid": found[1]}
-    if found := re.fullmatch(r"(?:https?://(?:api\.)?openalex\.org/(?:works/)?)?(W\d+)", text, re.I):
-        return {"openalex": found[1].upper()}
-    if found := re.search(r"https?://cran\.r-project\.org/(?:package=|web/packages/)([a-z][a-z0-9.]*[a-z0-9])", text, re.I):
-        return {"doi": CRAN + found[1].lower()}
-    return {}
-
+# ---------------------------------------------------------------- text
 
 def raised(text):
     """Text with ^ for the mark of a superscript between two digits: 45 people with a note 12 are not 4512."""
@@ -422,15 +377,18 @@ def together(token):
 
 def translate(query, term=str, negation="NOT"):
     """Write the query for one source: `term` marks each word or phrase, and side by side means AND."""
-    out = []
+    out, gap = [], Fail("a word is missing beside AND, OR or NOT, or between brackets; a title needs quotes")
     for token in TOKEN.findall(query):
         if token == "and":
             continue  # side by side means AND too
         if token in ("or", "not"):
             raise Fail("write OR and NOT in capital letters, or a title in quotation marks")
+        ended = out and out[-1] not in ("AND", "OR", negation, "(")
+        if not ended and (token in ("AND", "OR") or token == ")" and out or token == "NOT" and out[-1:] == [negation]):
+            raise gap
         if token == "NOT" and out[-1:] == ["AND"]:
             out.pop()
-        if token not in ("AND", "OR", "NOT", ")") and out and out[-1] not in ("AND", "OR", negation, "("):
+        if token not in ("AND", "OR", "NOT", ")") and ended:
             out.append("AND")
         token = token if "*" in token else together(token)  # no star works in a phrase
         out.append(negation if token == "NOT" else token if token in ("AND", "OR", "(", ")") else term(token))
@@ -449,6 +407,8 @@ def translate(query, term=str, negation="NOT"):
             levels[-1].add(token == "OR")
         if len(levels[-1]) > 1:
             raise Fail("AND beside OR needs brackets, as in (a OR b) AND c: the sources read it differently. Words side by side mean AND; a phrase needs quotes")
+    if out and out[-1] in ("AND", "OR", negation):
+        raise gap
     return re.sub(r"\( | \)", lambda m: m[0].strip(), " ".join(out))
 
 
@@ -1189,7 +1149,7 @@ def s2_names(run, args):
 def new_ones(run, args, order, details, size=S2_BATCH):
     """The rows of the first papers; behind --exclude it reads on until enough of them are new."""
     rows = []
-    for batch in openalex.chunks(order, size):
+    for count, batch in enumerate(openalex.chunks(order, size), 1):
         try:
             rows += details(batch)
         except Fail as problem:
@@ -1197,7 +1157,7 @@ def new_ones(run, args, order, details, size=S2_BATCH):
                 raise
             run.warn(f"fewer new papers than there are, run it again later: {problem}")
             break
-        if not args.exclude or sum(numbers(row).isdisjoint(args.exclude) and not REPORT.match(row.get("title") or "") for row in rows) >= args.limit:
+        if (sum(numbers(row).isdisjoint(args.exclude) and not REPORT.match(row.get("title") or "") for row in rows) if args.exclude else count * size) >= args.limit:
             break
     return rows
 
@@ -3407,6 +3367,8 @@ def lean(record):
            "title": untagged(known["full"]), "container-title": book_or_journal(record), "issued": issued(record),  # some titles are escaped twice
            **{field: first(record.get(field)) for field in fields}}
     row["publisher"] = untagged(row["publisher"])
+    for name in ("page", "article-number"):  # every style splits a range at "-"
+        row[name] = re.sub(r"(?<=\w)\s*[-\u2010-\u2015\u2212]+\s*(?=\w)", "-", str(row[name] or ""))
     if isinstance(row["version"], dict):  # of a preprint
         row["version"] = row["version"].get("version")
     degree = " ".join(record.get("degree") or [])
@@ -3491,7 +3453,7 @@ def written(row, style):
     fields = {**{role: " and ".join(map(person, row.get(role, []))) for role in ("author", "editor")},
               "title": shielded(escaped(row.get("title", ""))), place: escaped(within),
               "volume": escaped(row.get("volume", "")), "number": escaped(row.get("issue") or row.get("number", "")),
-              "pages": escaped(re.sub(r"(?<=\w)[-\u2013](?=\w)", "--", pages)), "year": year, maker: escaped(row.get("publisher", "")),
+              "pages": escaped(re.sub(r"(?<=\w)-(?=\w)", "--", pages)), "year": year, maker: escaped(row.get("publisher", "")),
               "isbn": row.get("ISBN"), "doi": row.get("DOI"), "url": row.get("URL")}
     return f"@{bib}{{x,\n" + ",\n".join(f"  {field}={{{value}}}" for field, value in fields.items() if value) + "\n}"
 
@@ -3696,7 +3658,7 @@ LAYOUT = ("author", "editor", "title", "booktitle", "journal", "journaltitle", "
 def whole_range(pages):
     """1123-30 as 1123--1130. What can be something else stays: 045101-1 and 10500-1 are article numbers, 10-1 is a page of chapter 10."""
     pages = re.sub(r"^\s*pp?\.\s*", "", pages, flags=re.I)
-    found = re.fullmatch(r"\s*([A-Za-z]*)(\d+)\s*(?:-{1,3}|[\u2013\u2014\udc96\udc97])\s*([A-Za-z]*)(\d+)\s*", pages)
+    found = re.fullmatch(r"\s*([A-Za-z]*)(\d+)\s*(?:-{1,3}|[\u2010-\u2015\u2212\udc96\udc97])\s*([A-Za-z]*)(\d+)\s*", pages)
     if not found or found[1] != found[3]:
         return pages
     start, end = found[2], found[4]
@@ -4019,7 +3981,7 @@ def arguments(argv):
 
     seven = commands.add_parser("similar", parents=[shared, finder], help="papers that are cited together with known papers")
     seven.add_argument("ids", nargs="+", help="DOI, PMID, PMCID, arXiv or OpenAlex ID; - reads stdin")
-    seven.add_argument("--limit", type=openalex.positive, default=200, help="200 if left out, 500 at most")
+    seven.add_argument("--limit", type=openalex.positive, default=200, help="200 if left out")
     seven.add_argument("--columns", help=f"{columns}, else {BRIEF}")
     seven.set_defaults(run=similar)
 
@@ -4091,10 +4053,13 @@ def main(argv=None):
     try:
         if args.command == "read":  # --out can be in it
             Path(args.folder).mkdir(parents=True, exist_ok=True)
+            if not os.access(args.folder, os.W_OK):
+                raise Fail(f"{args.folder}: the folder takes no new file")
         openalex.check_targets(args)
         if getattr(args, "exclude", None):  # read once, it can be a pipe
             args.exclude = set().union(*(numbers(row) for file in args.exclude for row in table(file, "id")))
-        args.run(run, args)
+        with guarded():
+            args.run(run, args)
     except (Fail, OSError) as problem:
         run.report()
         if isinstance(problem, OSError) and problem.filename and problem.strerror:

@@ -62,6 +62,11 @@ PREFIXES = {"doi": "works", "pmid": "works", "pmcid": "works", "arxiv": "works",
             "orcid": "authors", "ror": "institutions", "issn": "sources"}
 LETTERS = {"W": "works", "A": "authors", "I": "institutions", "S": "sources", "T": "topics",
            "P": "publishers", "F": "funders", "G": "awards"}
+SICI = r"\d\.\d\.[A-Za-z]{2};"  # follows the brackets in a DOI from before about 2002: <377::AID-JCC1>3.0.CO;2-P
+DOI = rf"10\.\d{{4,9}}/[^\s\"<>{{}}]+(?:<[^\s\"<>{{}}]*>{SICI}[^\s\"<>{{}}]+)?"
+BIORXIV = ("10.1101/", "10.64898/")  # the DOIs of bioRxiv and medRxiv
+ARXIV = r"(?:\d{4}\.\d{4,5}|[a-z-]+(?:\.[A-Z]{2})?/\d{7})"
+CRAN = "10.32614/cran.package."  # packages that CRAN has archived have no DOI
 
 
 class Fail(Exception):
@@ -130,10 +135,10 @@ def explain(raw):
     """Read the server's error body: (message, reason)."""
     try:
         body = json.loads(raw)
-    except ValueError:
+        errors = (body.get("validation") or {}).get("errors") or []
+        message = "; ".join(filter(None, (e.get("message") for e in errors))) or str(body.get("message") or body)
+    except (ValueError, AttributeError, TypeError):  # no JSON, or not in the usual form
         return raw.decode("utf-8", "replace")[:300], ""
-    errors = (body.get("validation") or {}).get("errors") or []
-    message = "; ".join(e.get("message", "") for e in errors) or body.get("message") or str(body)
     known = re.match(r"(\S+) is not a valid field\. Valid fields are [^:]*: (.*)", message, re.S)
     if known:  # the server lists over 200 names
         fields = re.split(r",\s*", known[2].rstrip(". \n"))
@@ -194,8 +199,10 @@ def guarded():
 def check_targets(args):
     """A wrong file name is told before the requests, not after them."""
     for file in filter(None, (args.out, getattr(args, "log", None))):
-        if Path(file).is_dir() or not Path(file).parent.is_dir():
-            problem = errno.EISDIR if Path(file).is_dir() else errno.ENOENT
+        place = Path(file)
+        problem = errno.EISDIR if place.is_dir() else errno.ENOENT if not place.parent.is_dir() else errno.EACCES
+        added = file != args.out and place.exists()  # to a log; else a new file takes the place of the old one
+        if problem != errno.EACCES or not (os.access(place, os.W_OK) or not added and os.access(place.resolve().parent, os.W_OK)):
             raise OSError(problem, os.strerror(problem), file)
 
 
@@ -221,8 +228,6 @@ def call(run, path, params=None, body=None):
         run.reused += 1
         return json.loads(raw)
     headers = {"Accept-Encoding": "gzip", "User-Agent": "academic-research-skill"}
-    if api_key():
-        headers["Authorization"] = "Bearer " + api_key()
     data = None
     if body is not None:
         data, headers["Content-Type"] = json.dumps(body).encode(), "application/json"
@@ -230,6 +235,8 @@ def call(run, path, params=None, body=None):
         wait = 2**attempt * random.uniform(0.5, 1)
         try:
             request = urllib.request.Request(url, data=data, headers=headers)
+            if key := api_key():
+                request.add_unredirected_header("Authorization", "Bearer " + key)  # a redirect to another host must not carry it
             with urllib.request.urlopen(request, timeout=60) as response:
                 raw = response.read()
                 if response.headers.get("Content-Encoding") == "gzip":
@@ -476,22 +483,55 @@ def write(run, args, rows):
     run.rows += count if args.out else 0  # after a failure the file holds none of them
 
 
+def bare_doi(text):
+    text = text or ""
+    if text.startswith("http"):
+        text = re.sub("%2f", "/", text, flags=re.I)
+        text = re.sub(r"(10\.\d{4,9}/[^\s?#&]*)(?<!;2-)[?#&]\S*", r"\1", text)  # what follows the DOI in an address; an old one can end in ;2-#
+        text = re.sub(r"(10\.\d{4,9}/\S+?)(?:/(?:full|abstract|e?pdf|html|meta))+/?$", r"\1", text)
+        text = re.sub(r"^(https?://(?:academic\.oup\.com/.*10\.\d{4,9}/.+(?=/\d+$)|link\.springer\.com/.+(?=\.pdf$))).*", r"\1", text)  # a number, or the kind of file
+    found = re.search(DOI, urllib.parse.unquote(text))
+    if not found:
+        return ""
+    doi = found[0].partition("](")[0].rstrip(".,;:'*`")  # Markdown
+    while doi.endswith((")", "]")) and doi.count(doi[-1]) > doi.count("(" if doi[-1] == ")" else "["):
+        doi = doi[:-1].rstrip(".,;:'")
+    if doi.startswith(BIORXIV):
+        doi = re.sub(r"(?<=\d)v\d+(\.\w.*)?$", "", doi)  # the version in an address of bioRxiv or medRxiv
+    return re.sub(r"^(10\.1007/.+)\.pdf$", r"\1", doi.lower())
+
+
+def identify(raw):
+    """{kind: value} for one identifier or address; empty when it is none."""
+    text = raw.strip()
+    if doi := bare_doi(text):
+        paper = re.fullmatch(rf"10\.48550/arxiv\.({ARXIV})(v\d+)?", doi, re.I)
+        return {"doi": f"10.48550/arxiv.{paper[1]}", "arxiv": paper[1]} if paper else {"doi": doi}
+    if found := re.fullmatch(rf"(?:https?://(?:www\.|export\.)?arxiv\.org/(?:abs|pdf|html)/|arxiv:\s*)?({ARXIV})(v\d+)?(?:\.pdf)?/?(?:[?#]\S*)?",
+                             text, re.I):
+        return {"arxiv": found[1], "doi": f"10.48550/arxiv.{found[1].lower()}"}
+    if found := re.search(r"\bPMC\d+", text, re.I):
+        return {"pmcid": found[0].upper()}
+    if found := re.fullmatch(r"(?:pmid:\s*|https?://(?:pubmed\.ncbi\.nlm\.nih\.gov|(?:www\.)?ncbi\.nlm\.nih\.gov/pubmed)/)(\d+)/?(?:[?#]\S*)?", text, re.I):
+        return {"pmid": found[1]}
+    if found := re.fullmatch(r"(?:https?://(?:api\.)?openalex\.org/(?:works/)?)?(W\d+)", text, re.I):
+        return {"openalex": found[1].upper()}
+    if found := re.search(r"https?://cran\.r-project\.org/(?:package=|web/packages/)([a-z][a-z0-9.]*[a-z0-9])", text, re.I):
+        return {"doi": CRAN + found[1].lower()}
+    return {}
+
+
 def locate(raw):
     """Map any identifier to (entity, API id)."""
-    text = raw.strip()
-    text = re.sub(r"^(?:https?://)?(?:api\.)?openalex\.org/(?:[a-z-]+/)?", "", text)
-    text = re.sub(r"^(?:https?://)?(?:dx\.|www\.)?doi\.org/", "doi:", text)
-    text = re.sub(r"^https?://pubmed\.ncbi\.nlm\.nih\.gov/(\d+)/?$", r"pmid:\1", text)
-    text = re.sub(r"^https?://(?:www\.|export\.)?arxiv\.org/(?:abs|pdf|html)/(.+?)(?:\.pdf)?$", r"arxiv:\1", text)
+    ids = identify(raw)
+    if kind := next((kind for kind in ("doi", "pmid", "pmcid") if kind in ids), None):
+        return "works", f"{kind}:{ids[kind]}"
+    text = re.sub(r"^(?:https?://)?(?:api\.)?openalex\.org/(?:[a-z-]+/)?", "", raw.strip())
     text = re.sub(r"^https?://(orcid|ror)\.org/", r"\1:", text)
-    if re.match(r"10\.\d{4,}/", text):
-        text = "doi:" + text
-    elif re.fullmatch(r"(\d{4}-){3}\d{3}[\dXx]", text):
+    if re.fullmatch(r"(\d{4}-){3}\d{3}[\dXx]", text):
         text = "orcid:" + text
     elif re.fullmatch(r"\d{4}-\d{3}[\dXx]", text):
         text = "issn:" + text
-    elif re.fullmatch(r"PMC\d+", text, re.I):
-        text = "pmcid:" + text
     prefix = text.partition(":")[0].lower()
     if prefix in PREFIXES:
         return PREFIXES[prefix], prefix + text[len(prefix):]
@@ -964,7 +1004,8 @@ def main(argv=None):
     drop_old_answers()
     try:
         check_targets(args)
-        args.run(run, args)
+        with guarded():
+            args.run(run, args)
         query = run.oql or args.command == "list" and shlex.join(argv or sys.argv[1:])  # an answer can lack its query
         if args.log and query:
             log(args, [(f"openalex {args.command}", query, run.total, run.rows)])

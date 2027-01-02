@@ -491,6 +491,15 @@ class PapersTest(unittest.TestCase):
         for query in ("(a OR b) AND c", "a OR (b c)", "(a OR b) NOT (c OR d) e"):
             papers.translate(query)
 
+    def test_an_operator_needs_a_word_on_each_side(self):
+        for query in ("trust game AND", "OR trust", "trust AND (x OR)", "trust AND AND game", "()", "trust ()", "a NOT", "(NOT) a", "AND NOT a", "a AND AND NOT b", "a NOT NOT b"):
+            for negation in ("NOT", "ANDNOT"):
+                with self.subTest(query), self.assertRaisesRegex(papers.Fail, "a word is missing"):
+                    papers.translate(query, negation=negation)
+        for query, wanted in (("a AND NOT b", "a NOT b"), ("a NOT b", "a NOT b"), ("NOT a", "NOT a"), ("(NOT a) AND b", "(NOT a) AND b"),
+                              ("a - b", 'a AND "-" AND b'), ("a & b", 'a AND "&" AND b'), ('"AND" b', '"AND" AND b'), ("", "")):
+            self.assertEqual(papers.translate(query), wanted)
+
     def test_a_long_query_is_divided_without_loss(self):
         def finds(query, words):
             python = re.sub(r"[a-z]", lambda m: str(m[0] in words), re.sub("(?<=.) NOT ", " AND NOT ", query))
@@ -729,6 +738,23 @@ class PapersTest(unittest.TestCase):
         self.assertEqual(self.server.tools, [])
         self.rows("network", "10.1000/seed")
         self.assertEqual(self.server.tools[0], ("find_similar_papers", {"seeds": ["10.1000/seed"], "limit": 100}))
+
+    def test_an_unexpected_answer_is_told_in_one_line(self):
+        with mock.patch.object(papers, "inciteful", return_value={"rows": []}):
+            self.rows("network", "10.1000/seed", "--show", "recent", code=1)
+        self.assertIn("ERROR: unexpected answer, KeyError: 'diagnostics'", self.err)
+
+    def test_a_limit_above_one_request(self):
+        for limit, size, wanted in ((800, 500, [500, 500]), (200, 500, [500]), (50, 50, [50])):  # the unknown one costs no second request
+            asked = []
+            papers.new_ones(openalex.Run(), mock.Mock(exclude=[], limit=limit), range(2000), lambda batch: asked.append(len(batch)) or [{"id": n} for n in batch[1:]], size)
+            self.assertEqual(asked, wanted)
+
+    def test_a_folder_that_takes_no_text_is_named_before_any_call(self):
+        with mock.patch.object(papers.os, "access", return_value=False):
+            self.rows("read", "10.1000/good", "--folder", self.folder, code=1)
+        self.assertIn(f"{self.folder}: the folder takes no new file", self.err)
+        self.assertEqual(self.server.seen, [])
 
     def test_a_refusal_is_not_saved(self):
         self.server.busy = ["Rate limit reached"]
@@ -2634,7 +2660,7 @@ class PapersTest(unittest.TestCase):
         self.assertEqual(self.tidied(want), want)
         self.assertEqual(self.tidied(text, "--no-fix"), text)
         self.assertEqual(self.server.seen, [])
-        for raw, good in {"1-5": "1--5", "583--589": "583--589", "12\u201315": "12--15", "045101-1": "045101-1", "115403-4": "115403-4", "e0123": "e0123", "S12-S18": "S12--S18",
+        for raw, good in {"1-5": "1--5", "583--589": "583--589", "12\u201315": "12--15", "12\u221215": "12--15", "045101-1": "045101-1", "115403-4": "115403-4", "e0123": "e0123", "S12-S18": "S12--S18",
                           "1,123-9,130": "1,123-9,130", "10500-1": "10500-1", "10-1": "10-1", "583-9": "583--589", "11023-38": "11023--11038", "p. 7": "7", "xii-xv": "xii-xv"}.items():
             with self.subTest(raw):
                 line = "@misc{a, title={T}, year={2019}, pages={%s}}\n"
@@ -2866,6 +2892,15 @@ class PapersTest(unittest.TestCase):
         self.assertEqual((record["type"], record["title"], record["ISSN"]), ("article-journal", "Trust & R&D: 100% more", "1234-5678"))
         self.assertEqual(self.asked("doi"), [])
 
+    def test_a_range_of_pages_in_every_style(self):
+        for page in ("e1-e12", "e1\u2013e12", "e1 \u2014 e12", "e1--e12", "e1\u2212e12"):
+            with self.subTest(page):
+                self.assertEqual(papers.lean(crossref("10.1000/range", **{"article-number": page}))["article-number"], "e1-e12")
+            with mock.patch.dict(REGISTRY, {"10.1000/range": crossref("10.1000/range", page=page, **{"container-title": ["J"]})}):
+                for style, wanted in (("ris", "SP  - e1\nEP  - e12\n"), ("bibtex", "pages={e1--e12}"), ("apa", "J, e1\u2013e12."), ("csl", '"page": "e1-e12"')):
+                    with self.subTest(page, style=style):
+                        self.assertIn(wanted, self.run_cli("cite", "10.1000/range", "--style", style, "--fresh")[1])
+
     def test_capitals_survive_a_bibtex_style(self):
         for title, wanted in {
                 "Protein structure prediction with AlphaFold": "Protein structure prediction with {AlphaFold}",
@@ -2987,7 +3022,9 @@ class PapersTest(unittest.TestCase):
     def test_identifiers(self):
         cases = {"https://doi.org/10.1016/S0140-6736(97)11096-0.": {"doi": "10.1016/s0140-6736(97)11096-0"},
                  "(doi:10.1234/abc)": {"doi": "10.1234/abc"}, "PMID: 123": {"pmid": "123"},
-                 "https://pubmed.ncbi.nlm.nih.gov/123/": {"pmid": "123"},
+                 "https://pubmed.ncbi.nlm.nih.gov/123/": {"pmid": "123"}, "https://pubmed.ncbi.nlm.nih.gov/123/?from=x": {"pmid": "123"},
+                 "https://www.ncbi.nlm.nih.gov/pubmed/123": {"pmid": "123"},
+                 "https://arxiv.org/abs/1706.03762?context=cs": {"arxiv": "1706.03762", "doi": "10.48550/arxiv.1706.03762"},
                  "https://pmc.ncbi.nlm.nih.gov/articles/PMC55/": {"pmcid": "PMC55"},
                  "arXiv:1706.03762v5": {"arxiv": "1706.03762", "doi": "10.48550/arxiv.1706.03762"},
                  "10.48550/arXiv.1706.03762": {"arxiv": "1706.03762", "doi": "10.48550/arxiv.1706.03762"},
@@ -3202,6 +3239,13 @@ class SkillTest(unittest.TestCase):
     def test_nothing_personal(self):
         for name, text in self.texts.items():
             self.assertIsNone(re.search(r"/(?:home|Users)/\w+|sci-?hub\.", text), name)
+
+    def test_both_manifests_agree(self):
+        files = [SKILL.parents[1] / folder / "plugin.json" for folder in ("", ".claude-plugin")]
+        if not all(file.is_file() for file in files):
+            self.skipTest("the skill is installed without its plugin")
+        one, two = (json.loads(file.read_text(encoding="utf-8")) for file in files)
+        self.assertEqual((one["name"], one["version"]), (two["name"], two["version"]))
 
     def test_size(self):
         self.assertLess(len(self.texts[Path("SKILL.md")].encode()), 9_500)

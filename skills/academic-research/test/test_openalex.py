@@ -229,6 +229,22 @@ class OpenAlexTest(unittest.TestCase):
         self.assertEqual(headers["Authorization"], "Bearer secret")
         self.assertNotIn("secret", path + str(pairs) + self.err)
 
+    def test_a_redirect_does_not_carry_the_key(self):
+        self.server.failures = [(302, {}, {"Location": openalex.API + "/works/W7"})]
+        with mock.patch.dict(os.environ, {"OPENALEX_API_KEY": "secret"}):
+            self.assertEqual(self.run_cli("get", "W1")[0], 0, self.err)
+        self.assertEqual(["Authorization" in headers for _, _, headers, _ in self.server.seen], [True, False])
+
+    def test_an_answer_in_another_form(self):
+        for code, body, told in ((200, ["odd"], "ERROR after 0 rows: unexpected answer, AttributeError"), (400, ["odd"], 'HTTP 400: ["odd"]'),
+                                 (400, {"validation": {"errors": [{"message": None}]}, "message": "bad"}, "HTTP 400: bad")):
+            with self.subTest(told):
+                self.server.failures = [(code, body, {})]
+                self.assertEqual(self.run_cli("list", "works", "--limit", "1")[0], 1)
+                self.assertIn(told, self.err)
+        self.server.failures = [(503, ["busy"], {})]
+        self.assertEqual(self.run_cli("list", "works", "--limit", "1")[0], 0, self.err)
+
     def test_short_429_is_retried_after_the_time_asked(self):
         self.server.failures = [(429, {"message": "slow down"}, {"Retry_After": "7"})]
         code, rows = self.run_cli("list", "works", "--limit", "1")
@@ -398,6 +414,19 @@ class OpenAlexTest(unittest.TestCase):
         self.assertIn("/no/such.csv", self.err)
         self.assertFalse(self.server.seen)
 
+    def test_a_folder_that_takes_no_file_is_named_before_any_call(self):
+        file = str(self.cache.with_name("new.csv"))
+        with mock.patch.object(openalex.os, "access", lambda place, _: Path(place).exists() and not Path(place).is_dir()):
+            for option in ("--out", "--log"):
+                self.assertEqual(self.run_cli("list", "works", option, file)[0], 1)
+                self.assertIn(file, self.err)
+                for old in (__file__, os.devnull):  # no new file is needed
+                    openalex.check_targets(openalex.arguments(["list", "works", option, old]))
+        with mock.patch.object(openalex.os, "access", lambda place, _: Path(place).is_dir()):  # the file is read-only, its folder is not
+            openalex.check_targets(openalex.arguments(["list", "works", "--out", __file__]))  # is replaced
+            self.assertEqual(self.run_cli("list", "works", "--log", __file__)[0], 1)
+        self.assertFalse(self.server.seen)
+
     def test_snowball_searches_while_it_reads_citations(self):
         for other in ("cites:W1,", "openalex:W50"):  # the citations, then the texts of the co-cited works
             with self.subTest(other):
@@ -494,9 +523,17 @@ class OpenAlexTest(unittest.TestCase):
     def test_addresses_are_identifiers(self):
         for address, known in (("https://www.doi.org/10.1000/2", ("works", "doi:10.1000/2")), ("doi.org/10.1000/2", ("works", "doi:10.1000/2")),
                                ("https://pubmed.ncbi.nlm.nih.gov/12/", ("works", "pmid:12")), ("openalex.org/W1", ("works", "W1")),
-                               ("https://arxiv.org/abs/1706.03762", ("works", "arxiv:1706.03762")),
-                               ("https://arxiv.org/pdf/1706.03762v5.pdf", ("works", "arxiv:1706.03762v5")),
-                               ("https://openalex.org/works/W1", ("works", "W1"))):
+                               ("https://arxiv.org/abs/1706.03762", ("works", "doi:10.48550/arxiv.1706.03762")),
+                               ("https://arxiv.org/pdf/1706.03762v5.pdf", ("works", "doi:10.48550/arxiv.1706.03762")),
+                               ("https://arxiv.org/abs/1706.03762/", ("works", "doi:10.48550/arxiv.1706.03762")),
+                               ("https://doi.org/10.1002/(sici)1097-0258(19991230)18:24<3389::aid-sim458>3.0.co;2-#",
+                                ("works", "doi:10.1002/(sici)1097-0258(19991230)18:24<3389::aid-sim458>3.0.co;2-#")),
+                               ("1706.03762", ("works", "doi:10.48550/arxiv.1706.03762")),
+                               ("https://doi.org/10.7717/peerj.4375?utm=1", ("works", "doi:10.7717/peerj.4375")),
+                               ("https://www.frontiersin.org/articles/10.3389/fpsyg.2018.01234/full", ("works", "doi:10.3389/fpsyg.2018.01234")),
+                               ("https://pmc.ncbi.nlm.nih.gov/articles/PMC55/", ("works", "pmcid:PMC55")), ("pmcid:55", ("works", "pmcid:55")),
+                               ("https://orcid.org/0000-0002-1825-0097", ("authors", "orcid:0000-0002-1825-0097")), ("2041-1723", ("sources", "issn:2041-1723")),
+                               ("https://openalex.org/authors/A5", ("authors", "A5")), ("https://openalex.org/works/W1", ("works", "W1"))):
             self.assertEqual(openalex.locate(address), known)
 
     def test_a_date_in_retry_after(self):
