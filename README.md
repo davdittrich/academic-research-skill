@@ -2,7 +2,7 @@
 
 An agent skill that finds, reads, checks and cites scholarly papers, and carries out a literature review step by step. It works in Claude Code, OpenAI Codex, Google Antigravity (`agy`), Qwen Code and pi. It needs Python 3.9 or later, no other packages and no API key.
 
-Language models write convincing references to papers that do not exist. In short literature reviews written by ChatGPT, 55% of the works that GPT-3.5 cited were made up, and 18% of those that GPT-4 cited (Walters & Wilder, 2023). Real papers cause trouble too. In medical journals, about one reference in four does not support the statement it is cited for as it should, and 12% are seriously wrong (Jergas & Baethge, 2015). This skill has the agent take every reference from a registry or an index, copy a quote for each claim, and let a program compare both with the source.
+Language models write convincing references to papers that do not exist. In short literature reviews written by ChatGPT, 55% of the works that GPT-3.5 cited were made up, and 18% of those that GPT-4 cited (Walters & Wilder, 2023). Real papers cause trouble too. In medical journals, about one reference in four does not fully support the statement it is cited for, and 12% are seriously wrong (Jergas & Baethge, 2015). This skill has the agent take every reference from a registry or an index, copy a quote for each claim, and let a program compare both with the source.
 
 ```text
 $ papers check refs.txt
@@ -98,14 +98,14 @@ python3 scripts/openalex.py list authors --search "Jennifer Doudna" --limit 5
 | Connect | `papers path`, `papers map` | How two papers are linked, or a picture of many as one web page. The map also names works that several of your papers cite and you do not have, retracted works they cite, and papers that share authors |
 | Find reviewers | `papers network --show authors`, `oa get`, `oa list` | Who works on the topic of a manuscript, where, and with whom they write |
 | Read | `papers read` | The open full text or a web page as plain text, with the line number of each section and the addresses of data and code |
-| Check references | `papers check` | Wrong, missing, repeated and retracted references, and also known replications, published versions of working papers, and public data. It reads BibTeX, RIS and CSV files, for example from Zotero, and plain lists with one reference in each line |
+| Check references | `papers check` | Wrong, missing, repeated and retracted references, and also known replications, published versions of working papers, and public data. For a rough note such as "Kahneman Tversky prospect theory 1979" it names the nearest paper. It reads BibTeX, RIS and CSV files, for example from Zotero, and plain lists with one reference in each line |
 | Check claims | `papers quotes` | Whether each quote, and each number in its claim, is in the paper, and on which PDF page or in which section. With it the agent compares a whole draft with the papers it cites, sentence by sentence |
 | Weigh a claim | the agent, with the commands above | The studies for and against one claim, with their methods and sizes, and the likely reason why they differ |
-| Cite | `papers cite` | BibTeX, RIS, CSL-JSON, or a style such as APA |
+| Cite | `papers cite` | BibTeX, RIS, CSL-JSON, APA 7, or another style by its name, such as `ieee` |
 | Tidy a BibTeX file | `papers tidy` | Corrected page ranges, DOIs and lists of names. On request it removes repeated entries, sorts, gives uniform keys such as `piwowar2018state`, and puts braces around `{DNA}` and names in titles. The rest of the file stays as it is, and missing fields are named |
 | Count | `oa list`, `oa oql` | Publications, citations and open access by author, institution, field or year |
 
-`papers` stands for `scripts/papers.py` and `oa` for `scripts/openalex.py`.
+`papers` stands for `scripts/papers.py` and `oa` for `scripts/openalex.py`. Both know a paper by its DOI, its number in PubMed, PubMed Central, arXiv or OpenAlex, or a web address that holds one of these.
 
 ## Sources
 
@@ -175,9 +175,9 @@ flowchart TD
 
 **Following citations.** `cocited()` scores a paper by how often it stands in the same reference list as your papers, known as co-citation (Small, 1973). Long lists count less. `expected()` gives the same score to the works that recent papers on your topic cite and your draft lacks. Without a draft it counts the papers that cite each work. The view `important` of `papers network` uses the PageRank (Brin & Page, 1998) that Inciteful computes.
 
-**Reading.** `full_text()` takes the best copy first: XML from PubMed Central, then arXiv, then bioRxiv or medRxiv, then an open PDF. Texts in CORE and the copies that Semantic Scholar knows come after these.
+**Reading.** `full_text()` takes the best copy first: XML from PubMed Central, then arXiv, then bioRxiv or medRxiv, then an open PDF. Texts in CORE and the copies that Semantic Scholar knows come after these. A text that belongs to another paper is skipped, because repositories sometimes file one under the wrong DOI.
 
-**Checking.** `check()` looks up each DOI in the registry and compares title, first author, year, volume and first page. When volume or page differs, it names what the registry has. A reference without a DOI is searched by title in OpenAlex and then in Crossref, and what can be a book also in Open Library. The verdict `unknown` means that a source did not answer. It is kept apart from `not found`, because a failed lookup does not show that a paper was invented.
+**Checking.** `check()` looks up each DOI in the registry and compares title, first author, year, volume and first page. When volume or page differs, it names what the registry has. A reference without a DOI is searched by title in OpenAlex and then in Crossref, and what can be a book also in Open Library. When OpenAlex is silent, Semantic Scholar stands in. The verdict `unknown` means that a source did not answer. It is kept apart from `not found`, because a failed lookup does not show that a paper was invented.
 
 **Tidying.** `tidy()` asks no service and changes your file only when `--out` names it. It takes two entries as one paper when they share the title and the DOI, the key, or all authors and the year, and when no field disagrees. The entry that stays gets the fields it lacks. All other repeated entries stay and are named.
 
@@ -196,7 +196,7 @@ flowchart TD
 
 The parts were tested against published reviews and labelled data. The main results:
 
-- **Checking references.** All 25 real references passed, with and without a DOI. All 25 with a wrong year and all 25 with a wrong first author were flagged. Of 25 references with a half-invented title, 23 were flagged. The other two lines also held the right title. Of references with a forged volume, all 197 were named, and of those with a forged first page 218 of 233.
+- **Checking references.** All 25 real references passed, with and without a DOI. All 25 with a wrong year and all 25 with a wrong first author were flagged. Of 25 references with a half-invented title, 23 were flagged. The other two lines also held the right title. The check also named all 197 references with a forged volume, and 218 of 233 with a forged first page.
 - **Books.** Of 20 well-known books without a DOI, 18 were confirmed. All 8 with a wrong first author were flagged, and none of 8 invented books passed.
 - **Few wrong alarms.** 776 of 777 random Crossref records agreed with their own entry in BibTeX and in two plain lines. The exception was a correction notice whose title holds the DOI of another paper.
 - **Retracted papers without a DOI.** 23 of 25 were named as retracted.
@@ -206,9 +206,11 @@ The parts were tested against published reviews and labelled data. The main resu
 - **One query is not enough.** In nine reviews on health and psychology, the first 100 rows of OpenAlex and of PubMed together held 24% of the papers that the reviews cite. This is why the skill uses several queries and follows citations.
 - **Search by meaning.** In 40 reviews it added 6% to the references found. In the first 20 rows the gain was within chance.
 - **Tidying.** In 118 different `.bib` files, 73 repeated entries were removed and no value was lost. A second run changed nothing.
-- **Speed.** For ten papers, checking takes about 5 seconds, and reading or citing as BibTeX about 4. Checking 200 references with a DOI takes about 15 seconds. Without a DOI, 40 take about 20, and longer when OpenAlex does not have them, because Crossref answers one search at a time. A style such as APA takes longer, because doi.org writes each entry separately.
+- **Speed.** For ten papers, checking takes about 5 seconds, and reading or citing as BibTeX about 4. Checking 200 references with a DOI takes about 15 seconds. Without a DOI, 40 take about 20, and longer when OpenAlex does not have them, because Crossref answers one search at a time. As APA, 41 papers take 5 to 12 seconds. Other styles such as IEEE take longer, because doi.org writes each entry separately.
 
-[references/measurements.md](skills/academic-research/references/measurements.md) has all tests, including the methods that were tried and dropped. The tests measure single steps. Whole reviews with and without the skill have not been compared yet.
+- **Agents with and without the skill.** Eleven tasks, such as a table of studies or a check of a bibliography, were each done once with the skill and once without. The results were close, and each side missed studies that the other found. With the skill the agents used 3% fewer tokens and 18% more time, most of it in one task, the search for reviewers. The skill had no OpenAlex budget in these runs, and it was changed after them where it was slow or missed something. One run of each task cannot show which way is better.
+
+[references/measurements.md](skills/academic-research/references/measurements.md) has all tests, including the methods that were tried and dropped. Whole reviews with and without the skill have not been compared yet.
 
 ## Settings
 
@@ -224,11 +226,11 @@ All settings are optional.
 
 You can also write the keys as `NAME=value` lines in `~/.config/environment.d/academic-research.conf`. The OpenAlex key goes into `openalex.conf` in the same folder.
 
-When the free budget of the day is used up, the skill goes on with the other sources.
+When the free OpenAlex budget of the day is used up, the skill goes on with the other sources. It still looks up as many as 300 known papers at a time in OpenAlex, one by one, because these requests are free.
 
 ## Privacy
 
-The scripts send your queries, and the identifiers, titles and reference lines you ask about, to the services listed above. They send an email address only to Unpaywall, and only if you set one. FLoRA gets the first three characters of a hash of each DOI. Your own PDF files, notes and tables are not uploaded by the scripts. What your agent sends to its language model is up to that agent.
+The scripts send your queries, and the identifiers, titles and reference lines you ask about, to the services listed above. They send an email address only to Unpaywall, and only if you set one. Each key goes only to the service that issued it. FLoRA gets the first three characters of a hash of each DOI. Your own PDF files, notes and tables are not uploaded by the scripts. What your agent sends to its language model is up to that agent.
 
 ## Limits
 
@@ -248,7 +250,7 @@ cd skills/academic-research
 python3 -m unittest discover -s test
 ```
 
-The tests use a local stand-in for the services. `PAPERS_LIVE=1` and `OPENALEX_LIVE=1` also ask the real ones.
+The tests use a local stand-in for the services. `PAPERS_LIVE=1` and `OPENALEX_LIVE=1` also ask the real ones. GitHub runs the tests on Python 3.9 and on the newest version after each push.
 
 ```text
 plugin.json            manifest for Codex, Antigravity and Qwen Code (Agent Plugins format)
